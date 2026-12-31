@@ -16,6 +16,69 @@
       font-size: 1.1rem;
       margin: 0 0 12px;
     }
+    h2 {
+      font-size: 1rem;
+      margin: 0;
+    }
+    #sessionsSection {
+      background: #1a1a1a;
+      border: 1px solid #333;
+      border-radius: 10px;
+      padding: 12px;
+      margin-bottom: 14px;
+    }
+    .sessions-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .sessions-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+      gap: 8px;
+    }
+    .session-card {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 4px;
+      width: 100%;
+      text-align: start;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid #3b4b5a;
+      background: #202a33;
+      color: #eee;
+    }
+    .session-card:hover {
+      border-color: #6aa6d8;
+    }
+    .session-card.active {
+      border-color: #4caf50;
+      background: #1d3322;
+      box-shadow: 0 0 0 1px #4caf50 inset;
+    }
+    .session-card .device-name {
+      font-weight: 700;
+      font-size: 0.95rem;
+    }
+    .session-card .device-room {
+      color: #9ad;
+      font-size: 0.8rem;
+      direction: ltr;
+      unicode-bidi: plaintext;
+    }
+    .session-card .device-time {
+      color: #889;
+      font-size: 0.72rem;
+    }
+    .empty {
+      color: #888;
+      font-size: 0.9rem;
+      padding: 4px 0;
+    }
     form {
       display: flex;
       gap: 8px;
@@ -31,6 +94,10 @@
     button {
       cursor: pointer;
     }
+    .sessions-header button {
+      padding: 4px 10px;
+      font-size: 0.8rem;
+    }
     video {
       width: 100%;
       max-height: 80vh;
@@ -45,9 +112,20 @@
 </head>
 <body>
   <h1>بث الشاشة - Viewer</h1>
+
+  <section id="sessionsSection" aria-label="الأجهزة المتصلة">
+    <div class="sessions-header">
+      <h2>الأجهزة المتصلة</h2>
+      <button type="button" id="refreshSessionsBtn">تحديث</button>
+    </div>
+    <div id="sessionsList" class="sessions-list">
+      <div class="empty">جارٍ تحميل الجلسات...</div>
+    </div>
+  </section>
+
   <form id="roomForm">
     <input id="roomInput" name="roomId" placeholder="roomId" required />
-    <button type="submit">انضمام</button>
+    <button type="submit">انضمام بالغرفة</button>
   </form>
   <div id="status">جارٍ الاتصال...</div>
   <video id="remoteVideo" autoplay playsinline controls muted></video>
@@ -58,21 +136,17 @@
     const roomForm = document.getElementById("roomForm");
     const statusEl = document.getElementById("status");
     const remoteVideo = document.getElementById("remoteVideo");
+    const sessionsList = document.getElementById("sessionsList");
+    const refreshSessionsBtn = document.getElementById("refreshSessionsBtn");
 
     let currentRoom = (params.get("roomId") || params.get("room") || "demo").trim() || "demo";
+    let selectedSessionId = (params.get("sessionId") || "").trim() || null;
+    let selectedDeviceName = (params.get("deviceName") || "").trim() || null;
+    let sessionsCache = [];
+    let sessionsRequestInFlight = false;
+    let connectionToken = 0;
+
     roomInput.value = currentRoom;
-
-    roomForm.addEventListener("submit", (event) => {
-      event.preventDefault();
-      const value = roomInput.value.trim();
-      if (!value) return;
-      const url = new URL(location.href);
-      url.searchParams.set("roomId", value);
-      location.href = url.toString();
-    });
-
-    const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${wsProtocol}//${location.host}/ws?roomId=${encodeURIComponent(currentRoom)}&role=viewer`;
 
     let ws = null;
     let pc = null;
@@ -86,6 +160,57 @@
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify(message));
       }
+    }
+
+    function cleanupConnection() {
+      return new Promise((resolve) => {
+        if (pc) {
+          try {
+            pc.onicecandidate = null;
+            pc.ontrack = null;
+            pc.onconnectionstatechange = null;
+            pc.close();
+          } catch (error) {
+            console.warn("pc close failed", error);
+          }
+          pc = null;
+        }
+        pendingCandidates = [];
+        if (remoteVideo.srcObject) {
+          try {
+            remoteVideo.srcObject.getTracks().forEach((track) => track.stop());
+          } catch (error) {
+            console.warn("track stop failed", error);
+          }
+          remoteVideo.srcObject = null;
+        }
+
+        const oldWs = ws;
+        ws = null;
+        if (!oldWs || oldWs.readyState === WebSocket.CLOSED) {
+          resolve();
+          return;
+        }
+
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(finish, 400);
+
+        oldWs.onopen = null;
+        oldWs.onmessage = null;
+        oldWs.onerror = null;
+        oldWs.onclose = finish;
+        try {
+          oldWs.close(1000, "switching");
+        } catch (error) {
+          finish();
+        }
+      });
     }
 
     function createPeerConnection() {
@@ -140,7 +265,8 @@
       }
     }
 
-    async function handleOffer(message) {
+    async function handleOffer(message, token) {
+      if (token !== connectionToken) return;
       if (!pc) pc = createPeerConnection();
 
       let sdp = message.sdp ?? message.description ?? message.payload;
@@ -151,15 +277,18 @@
       }
 
       await pc.setRemoteDescription(sdp);
+      if (token !== connectionToken) return;
       await flushPendingCandidates();
 
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
+      if (token !== connectionToken) return;
       sendSignal({ type: "answer", sdp: answer });
       setStatus("تم إرسال الـ answer، بانتظار الفيديو...");
     }
 
-    async function handleIceCandidate(message) {
+    async function handleIceCandidate(message, token) {
+      if (token !== connectionToken) return;
       const candidate = message.candidate ?? message.payload;
       if (!candidate) return;
 
@@ -174,15 +303,49 @@
       }
     }
 
-    function connect() {
-      setStatus("جارٍ الاتصال بالخادم...");
-      ws = new WebSocket(wsUrl);
+    function updateSelectedUrl(roomId, sessionId) {
+      const url = new URL(location.href);
+      url.searchParams.set("roomId", roomId);
+      if (sessionId) {
+        url.searchParams.set("sessionId", sessionId);
+      } else {
+        url.searchParams.delete("sessionId");
+      }
+      history.replaceState(null, "", url.toString());
+    }
 
-      ws.onopen = () => {
-        setStatus("متصل بخادم الإشارات، بانتظار الـ sender...");
+    async function connectViewer({ roomId, sessionId = null, deviceName = null, updateUrl = true }) {
+      const room = (roomId || "").trim();
+      if (!room) return;
+
+      const token = ++connectionToken;
+      currentRoom = room;
+      roomInput.value = room;
+      selectedSessionId = sessionId || null;
+      selectedDeviceName = deviceName || null;
+      if (updateUrl) updateSelectedUrl(room, sessionId);
+      renderSessions();
+
+      const label = selectedDeviceName || room;
+      setStatus(`جارٍ الاتصال بجهاز ${label}...`);
+      await cleanupConnection();
+      if (token !== connectionToken) return;
+
+      const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
+      const query = new URLSearchParams({ roomId: room, role: "viewer" });
+      if (sessionId) query.set("sessionId", sessionId);
+      const wsUrl = `${wsProtocol}//${location.host}/ws?${query.toString()}`;
+
+      const socket = new WebSocket(wsUrl);
+      ws = socket;
+
+      socket.onopen = () => {
+        if (token !== connectionToken || ws !== socket) return;
+        setStatus(`متصل بخادم الإشارات، بانتظار بث ${label}...`);
       };
 
-      ws.onmessage = async (event) => {
+      socket.onmessage = async (event) => {
+        if (token !== connectionToken || ws !== socket) return;
         let message;
         try {
           message = JSON.parse(event.data);
@@ -192,12 +355,26 @@
 
         try {
           if (message.type === "offer") {
-            await handleOffer(message);
+            await handleOffer(message, token);
           } else if (message.type === "ice-candidate") {
-            await handleIceCandidate(message);
+            await handleIceCandidate(message, token);
           } else if (message.type === "peer-joined") {
+            if (token !== connectionToken) return;
             setStatus("انضم الـ sender، بانتظار الـ offer...");
           } else if (message.type === "peer-left") {
+            if (token !== connectionToken) return;
+            if (message.role === "sender") {
+              if (pc) {
+                try {
+                  pc.close();
+                } catch (error) {
+                  console.warn("pc close failed", error);
+                }
+                pc = null;
+                pendingCandidates = [];
+                remoteVideo.srcObject = null;
+              }
+            }
             setStatus("غادر الـ sender");
           } else if (message.type === "error") {
             setStatus("خطأ: " + (message.message || "غير معروف"));
@@ -208,17 +385,116 @@
         }
       };
 
-      ws.onclose = (event) => {
+      socket.onclose = (event) => {
+        if (token !== connectionToken || ws !== socket) return;
+        ws = null;
         const detail = event.reason ? ` (${event.code}: ${event.reason})` : ` (${event.code})`;
         setStatus(`انقطع الاتصال بخادم الإشارات${detail}`);
       };
 
-      ws.onerror = () => {
-        setStatus(`خطأ في الاتصال بخادم الإشارات: ${wsUrl}`);
+      socket.onerror = () => {
+        if (token !== connectionToken || ws !== socket) return;
+        setStatus(`خطأ في الاتصال بخادم الإشارات (${room})`);
       };
     }
 
-    connect();
+    function renderSessions() {
+      if (!Array.isArray(sessionsCache) || sessionsCache.length === 0) {
+        sessionsList.innerHTML = "";
+        const empty = document.createElement("div");
+        empty.className = "empty";
+        empty.textContent = "لا توجد أجهزة متصلة حالياً";
+        sessionsList.appendChild(empty);
+        return;
+      }
+
+      sessionsList.innerHTML = "";
+      for (const session of sessionsCache) {
+        const card = document.createElement("button");
+        card.type = "button";
+        card.className = "session-card";
+        if (selectedSessionId && session.sessionId === selectedSessionId) {
+          card.classList.add("active");
+        }
+        card.dataset.sessionId = session.sessionId || "";
+
+        const nameEl = document.createElement("span");
+        nameEl.className = "device-name";
+        nameEl.textContent = session.deviceName || "جهاز غير معروف";
+
+        const roomEl = document.createElement("span");
+        roomEl.className = "device-room";
+        roomEl.textContent = `roomId: ${session.roomId || ""}`;
+
+        card.appendChild(nameEl);
+        card.appendChild(roomEl);
+
+        if (session.connectedAt) {
+          const timeEl = document.createElement("span");
+          timeEl.className = "device-time";
+          const date = new Date(session.connectedAt);
+          timeEl.textContent = Number.isNaN(date.getTime())
+            ? session.connectedAt
+            : "متصل منذ " + date.toLocaleTimeString("ar");
+          card.appendChild(timeEl);
+        }
+
+        card.addEventListener("click", () => {
+          connectViewer({
+            roomId: session.roomId,
+            sessionId: session.sessionId,
+            deviceName: session.deviceName
+          });
+        });
+        sessionsList.appendChild(card);
+      }
+    }
+
+    async function refreshSessions() {
+      if (sessionsRequestInFlight) return;
+      sessionsRequestInFlight = true;
+      try {
+        const response = await fetch("/api/sessions", { cache: "no-store" });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+        sessionsCache = Array.isArray(data)
+          ? data
+          : Array.isArray(data.sessions)
+            ? data.sessions
+            : [];
+        renderSessions();
+      } catch (error) {
+        console.warn("Failed to load sessions", error);
+        sessionsList.innerHTML = "";
+        const message = document.createElement("div");
+        message.className = "empty";
+        message.textContent = "تعذر تحميل قائمة الأجهزة";
+        sessionsList.appendChild(message);
+      } finally {
+        sessionsRequestInFlight = false;
+      }
+    }
+
+    roomForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const value = roomInput.value.trim();
+      if (!value) return;
+      connectViewer({ roomId: value });
+    });
+
+    refreshSessionsBtn.addEventListener("click", () => {
+      refreshSessions();
+    });
+
+    refreshSessions();
+    setInterval(refreshSessions, 2000);
+
+    connectViewer({
+      roomId: currentRoom,
+      sessionId: selectedSessionId,
+      deviceName: selectedDeviceName,
+      updateUrl: false
+    });
   </script>
 </body>
 </html>

@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Minimal in-memory WebRTC signaling server (aiohttp).
 
-Relays offer / answer / ice-candidate messages between the two clients
-(sender and viewer) that share the same roomId. No messages are stored.
+Relays offer / answer / ice-candidate messages between a sender (phone) and
+its viewer. Each active sender is tracked as a named session so the web page
+can list connected devices and pick which stream to watch. No messages are
+stored.
 """
 
 import asyncio
 import json
 import os
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from aiohttp import WSMsgType, web
@@ -15,10 +20,37 @@ from aiohttp import WSMsgType, web
 BASE_DIR = Path(__file__).resolve().parent
 ALLOWED_MESSAGE_TYPES = {"offer", "answer", "ice-candidate"}
 ROLES = {"sender", "viewer"}
+MAX_ROOM_ID_LENGTH = 128
+MAX_SESSION_ID_LENGTH = 128
+MAX_DEVICE_NAME_LENGTH = 128
+
+
+@dataclass
+class SenderSession:
+    session_id: str
+    room_id: str
+    device_name: str
+    connected_at: str
+    ws: web.WebSocketResponse
+    viewer: "ViewerConnection | None" = None
+
+
+@dataclass
+class ViewerConnection:
+    ws: web.WebSocketResponse
+    room_id: str
+    requested_session_id: str | None = None
+    sender: SenderSession | None = None
+
 
 # Only live connection references; nothing is persisted or buffered.
-rooms: dict[str, dict[str, web.WebSocketResponse]] = {}
-rooms_lock = asyncio.Lock()
+senders: dict[str, SenderSession] = {}
+waiting_viewers: dict[str, ViewerConnection] = {}
+state_lock = asyncio.Lock()
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def other_role(role: str) -> str:
@@ -39,12 +71,38 @@ async def send_json(ws: web.WebSocketResponse, payload: dict) -> bool:
     return await send_text(ws, json.dumps(payload))
 
 
+async def announce_peer_joined(
+    new_ws: web.WebSocketResponse,
+    new_role: str,
+    peer_ws: web.WebSocketResponse | None,
+) -> None:
+    await send_json(new_ws, {"type": "peer-joined", "role": other_role(new_role)})
+    if peer_ws is not None and not peer_ws.closed:
+        await send_json(peer_ws, {"type": "peer-joined", "role": new_role})
+
+
 async def index(request: web.Request) -> web.FileResponse:
     return web.FileResponse(BASE_DIR / "index.html")
 
 
 async def health(request: web.Request) -> web.Response:
     return web.json_response({"status": "ok", "service": "signaling-server"})
+
+
+async def sessions_api(request: web.Request) -> web.Response:
+    async with state_lock:
+        active = [
+            {
+                "sessionId": sender.session_id,
+                "roomId": sender.room_id,
+                "deviceName": sender.device_name,
+                "connectedAt": sender.connected_at,
+            }
+            for sender in senders.values()
+            if not sender.ws.closed
+        ]
+    active.sort(key=lambda item: item["connectedAt"])
+    return web.json_response(active, headers={"Cache-Control": "no-store"})
 
 
 async def websocket_handler(request: web.Request) -> web.StreamResponse:
@@ -57,47 +115,141 @@ async def websocket_handler(request: web.Request) -> web.StreamResponse:
         or request.query.get("room_id")
         or ""
     ).strip()
-    role = (request.query.get("role") or "").strip().lower()
+    requested_role = (request.query.get("role") or "").strip().lower()
+    requested_session_id = (
+        request.query.get("sessionId") or request.query.get("session_id") or ""
+    ).strip()
+    device_name = (
+        request.query.get("deviceName") or request.query.get("device_name") or ""
+    ).strip()
 
     if not room_id:
         raise web.HTTPBadRequest(text="roomId is required")
-    if len(room_id) > 128:
+    if len(room_id) > MAX_ROOM_ID_LENGTH:
         raise web.HTTPBadRequest(text="roomId is too long")
-    if role and role not in ROLES:
+    if requested_role and requested_role not in ROLES:
         raise web.HTTPBadRequest(text="role must be sender or viewer")
+    if len(requested_session_id) > MAX_SESSION_ID_LENGTH:
+        raise web.HTTPBadRequest(text="sessionId is too long")
+    if device_name:
+        device_name = device_name[:MAX_DEVICE_NAME_LENGTH]
 
     ws = web.WebSocketResponse(heartbeat=30.0, max_msg_size=1024 * 1024)
 
-    async with rooms_lock:
-        room = rooms.setdefault(room_id, {})
-        if role:
-            if role in room:
-                raise web.HTTPConflict(text=f"{role} already connected to this room")
+    sender_session: SenderSession | None = None
+    viewer_connection: ViewerConnection | None = None
+    paired_viewer: ViewerConnection | None = None
+    paired_sender: SenderSession | None = None
+    role = requested_role
+
+    async with state_lock:
+        if not role:
+            room_has_sender = any(
+                sender.room_id == room_id and not sender.ws.closed
+                for sender in senders.values()
+            )
+            role = "viewer" if room_has_sender else "sender"
+
+        if role == "sender":
+            session_id = requested_session_id or uuid.uuid4().hex
+            existing = senders.get(session_id)
+            if existing is not None:
+                if not existing.ws.closed:
+                    raise web.HTTPConflict(text="sessionId already connected")
+                senders.pop(session_id, None)
+                if existing.viewer is not None:
+                    existing.viewer.sender = None
+
+            sender_session = SenderSession(
+                session_id=session_id,
+                room_id=room_id,
+                device_name=device_name or "Unknown Device",
+                connected_at=utc_now_iso(),
+                ws=ws,
+            )
+            senders[session_id] = sender_session
+
+            waiting = waiting_viewers.pop(room_id, None)
+            if waiting is not None and not waiting.ws.closed:
+                sender_session.viewer = waiting
+                waiting.sender = sender_session
+                paired_viewer = waiting
         else:
-            if "sender" not in room:
-                role = "sender"
-            elif "viewer" not in room:
-                role = "viewer"
+            if requested_session_id:
+                sender = senders.get(requested_session_id)
+                if sender is None or sender.ws.closed:
+                    raise web.HTTPNotFound(text="session not found")
+                if sender.viewer is not None and not sender.viewer.ws.closed:
+                    raise web.HTTPConflict(text="viewer already connected to this session")
+                viewer_connection = ViewerConnection(
+                    ws=ws,
+                    room_id=room_id,
+                    requested_session_id=requested_session_id,
+                    sender=sender,
+                )
+                sender.viewer = viewer_connection
+                paired_sender = sender
             else:
-                raise web.HTTPConflict(text="Room is full")
-        room[role] = ws
+                candidates = [
+                    sender
+                    for sender in senders.values()
+                    if sender.room_id == room_id and not sender.ws.closed
+                ]
+                candidates.sort(key=lambda sender: sender.connected_at, reverse=True)
+                sender = next(
+                    (
+                        candidate
+                        for candidate in candidates
+                        if candidate.viewer is None or candidate.viewer.ws.closed
+                    ),
+                    None,
+                )
+                if sender is not None:
+                    viewer_connection = ViewerConnection(
+                        ws=ws,
+                        room_id=room_id,
+                        requested_session_id=None,
+                        sender=sender,
+                    )
+                    sender.viewer = viewer_connection
+                    paired_sender = sender
+                else:
+                    waiting = waiting_viewers.get(room_id)
+                    if waiting is not None and not waiting.ws.closed:
+                        raise web.HTTPConflict(text="viewer already connected to this room")
+                    if candidates:
+                        raise web.HTTPConflict(text="viewer already connected to this room")
+                    viewer_connection = ViewerConnection(ws=ws, room_id=room_id)
+                    waiting_viewers[room_id] = viewer_connection
 
     try:
         await ws.prepare(request)
     except Exception:
-        async with rooms_lock:
-            room = rooms.get(room_id)
-            if room and room.get(role) is ws:
-                del room[role]
-                if not room:
-                    rooms.pop(room_id, None)
+        async with state_lock:
+            if sender_session is not None:
+                if senders.get(sender_session.session_id) is sender_session:
+                    del senders[sender_session.session_id]
+                if paired_viewer is not None:
+                    sender_session.viewer = None
+                    paired_viewer.sender = None
+                    existing_waiting = waiting_viewers.get(room_id)
+                    if existing_waiting is None or existing_waiting.ws.closed:
+                        waiting_viewers[room_id] = paired_viewer
+            elif viewer_connection is not None:
+                if waiting_viewers.get(room_id) is viewer_connection:
+                    del waiting_viewers[room_id]
+                if paired_sender is not None and paired_sender.viewer is viewer_connection:
+                    paired_sender.viewer = None
         raise
 
-    peer_role = other_role(role)
-    peer = room.get(peer_role)
-    if peer is not None and not peer.closed:
-        await send_json(ws, {"type": "peer-joined", "role": peer_role})
-        await send_json(peer, {"type": "peer-joined", "role": role})
+    if sender_session is not None and paired_viewer is not None:
+        await announce_peer_joined(
+            sender_session.ws, "sender", paired_viewer.ws
+        )
+    elif viewer_connection is not None and paired_sender is not None:
+        await announce_peer_joined(
+            viewer_connection.ws, "viewer", paired_sender.ws
+        )
 
     try:
         async for msg in ws:
@@ -120,27 +272,51 @@ async def websocket_handler(request: web.Request) -> web.StreamResponse:
                     )
                     continue
 
-                current_peer = room.get(peer_role)
-                if current_peer is None or current_peer.closed:
+                peer: web.WebSocketResponse | None = None
+                async with state_lock:
+                    if sender_session is not None:
+                        viewer = sender_session.viewer
+                        peer = viewer.ws if viewer is not None else None
+                    elif viewer_connection is not None:
+                        sender = viewer_connection.sender
+                        peer = sender.ws if sender is not None else None
+
+                if peer is None or peer.closed:
                     await send_json(ws, {"type": "error", "message": "peer not connected"})
                     continue
 
                 # Forward the original message unchanged; never store it.
-                await send_text(current_peer, msg.data)
+                await send_text(peer, msg.data)
             elif msg.type == WSMsgType.ERROR:
                 break
     finally:
-        current_peer = None
-        async with rooms_lock:
-            active_room = rooms.get(room_id)
-            if active_room is not None and active_room.get(role) is ws:
-                del active_room[role]
-                current_peer = active_room.get(peer_role)
-                if not active_room:
-                    rooms.pop(room_id, None)
+        peer_to_notify: web.WebSocketResponse | None = None
+        departed_role = role
 
-        if current_peer is not None and not current_peer.closed:
-            await send_json(current_peer, {"type": "peer-left", "role": role})
+        async with state_lock:
+            if sender_session is not None:
+                if senders.get(sender_session.session_id) is sender_session:
+                    del senders[sender_session.session_id]
+                viewer = sender_session.viewer
+                sender_session.viewer = None
+                if viewer is not None:
+                    viewer.sender = None
+                    peer_to_notify = viewer.ws
+                    if viewer.requested_session_id is None and not viewer.ws.closed:
+                        existing_waiting = waiting_viewers.get(room_id)
+                        if existing_waiting is None or existing_waiting.ws.closed:
+                            waiting_viewers[room_id] = viewer
+            elif viewer_connection is not None:
+                if waiting_viewers.get(room_id) is viewer_connection:
+                    del waiting_viewers[room_id]
+                sender = viewer_connection.sender
+                viewer_connection.sender = None
+                if sender is not None and sender.viewer is viewer_connection:
+                    sender.viewer = None
+                    peer_to_notify = sender.ws
+
+        if peer_to_notify is not None and not peer_to_notify.closed:
+            await send_json(peer_to_notify, {"type": "peer-left", "role": departed_role})
 
     return ws
 
@@ -153,6 +329,7 @@ def create_app() -> web.Application:
     app.router.add_get("/ws/", websocket_handler)
     app.router.add_get("/health", health)
     app.router.add_get("/healthz", health)
+    app.router.add_get("/api/sessions", sessions_api)
     return app
 
 
