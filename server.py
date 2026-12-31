@@ -33,6 +33,7 @@ class SenderSession:
     connected_at: str
     ws: web.WebSocketResponse
     viewer: "ViewerConnection | None" = None
+    superseded: bool = False
 
 
 @dataclass
@@ -47,6 +48,24 @@ class ViewerConnection:
 senders: dict[str, SenderSession] = {}
 waiting_viewers: dict[str, ViewerConnection] = {}
 state_lock = asyncio.Lock()
+background_tasks: set[asyncio.Task] = set()
+
+
+def close_socket_soon(
+    ws: web.WebSocketResponse,
+    code: int = 4001,
+    message: str = "replaced by reconnect",
+) -> None:
+    async def _close() -> None:
+        try:
+            if not ws.closed:
+                await ws.close(code=code, message=message.encode("utf-8"))
+        except Exception:
+            pass
+
+    task = asyncio.create_task(_close())
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
 
 
 def utc_now_iso() -> str:
@@ -91,16 +110,24 @@ async def health(request: web.Request) -> web.Response:
 
 async def sessions_api(request: web.Request) -> web.Response:
     async with state_lock:
-        active = [
-            {
-                "sessionId": sender.session_id,
-                "roomId": sender.room_id,
-                "deviceName": sender.device_name,
-                "connectedAt": sender.connected_at,
-            }
-            for sender in senders.values()
-            if not sender.ws.closed
-        ]
+        live = [sender for sender in senders.values() if not sender.ws.closed]
+
+    # Keep only the newest live sender for each session/device pair so a
+    # reconnecting phone never appears twice while stale sockets time out.
+    deduped: dict[tuple[str, str], SenderSession] = {}
+    for sender in sorted(live, key=lambda item: item.connected_at, reverse=True):
+        key = (sender.room_id.strip().casefold(), sender.device_name.strip().casefold())
+        deduped.setdefault(key, sender)
+
+    active = [
+        {
+            "sessionId": sender.session_id,
+            "roomId": sender.room_id,
+            "deviceName": sender.device_name,
+            "connectedAt": sender.connected_at,
+        }
+        for sender in deduped.values()
+    ]
     active.sort(key=lambda item: item["connectedAt"])
     return web.json_response(active, headers={"Cache-Control": "no-store"})
 
@@ -134,12 +161,13 @@ async def websocket_handler(request: web.Request) -> web.StreamResponse:
     if device_name:
         device_name = device_name[:MAX_DEVICE_NAME_LENGTH]
 
-    ws = web.WebSocketResponse(heartbeat=30.0, max_msg_size=1024 * 1024)
+    ws = web.WebSocketResponse(heartbeat=25.0, max_msg_size=1024 * 1024)
 
     sender_session: SenderSession | None = None
     viewer_connection: ViewerConnection | None = None
     paired_viewer: ViewerConnection | None = None
     paired_sender: SenderSession | None = None
+    old_sockets_to_close: list[web.WebSocketResponse] = []
     role = requested_role
 
     async with state_lock:
@@ -152,28 +180,54 @@ async def websocket_handler(request: web.Request) -> web.StreamResponse:
 
         if role == "sender":
             session_id = requested_session_id or uuid.uuid4().hex
-            existing = senders.get(session_id)
-            if existing is not None:
-                if not existing.ws.closed:
-                    raise web.HTTPConflict(text="sessionId already connected")
-                senders.pop(session_id, None)
-                if existing.viewer is not None:
-                    existing.viewer.sender = None
+            effective_device_name = device_name or "Unknown Device"
+            replacements: list[SenderSession] = []
+            existing_by_id = senders.get(session_id)
+            if existing_by_id is not None:
+                replacements.append(existing_by_id)
+            if device_name:
+                device_key = effective_device_name.strip().casefold()
+                for candidate in list(senders.values()):
+                    if candidate is existing_by_id:
+                        continue
+                    if candidate.device_name.strip().casefold() == device_key:
+                        replacements.append(candidate)
+
+            inherited_viewer: ViewerConnection | None = None
+            for old in replacements:
+                old.superseded = True
+                if senders.get(old.session_id) is old:
+                    del senders[old.session_id]
+                if old.ws is not ws and not old.ws.closed:
+                    old_sockets_to_close.append(old.ws)
+                old_viewer = old.viewer
+                old.viewer = None
+                if old_viewer is not None and not old_viewer.ws.closed:
+                    old_viewer.sender = None
+                    if inherited_viewer is None:
+                        if old_viewer.requested_session_id is not None:
+                            old_viewer.requested_session_id = session_id
+                        inherited_viewer = old_viewer
 
             sender_session = SenderSession(
                 session_id=session_id,
                 room_id=room_id,
-                device_name=device_name or "Unknown Device",
+                device_name=effective_device_name,
                 connected_at=utc_now_iso(),
                 ws=ws,
             )
             senders[session_id] = sender_session
 
-            waiting = waiting_viewers.pop(room_id, None)
-            if waiting is not None and not waiting.ws.closed:
-                sender_session.viewer = waiting
-                waiting.sender = sender_session
-                paired_viewer = waiting
+            if inherited_viewer is not None:
+                sender_session.viewer = inherited_viewer
+                inherited_viewer.sender = sender_session
+                paired_viewer = inherited_viewer
+            else:
+                waiting = waiting_viewers.pop(room_id, None)
+                if waiting is not None and not waiting.ws.closed:
+                    sender_session.viewer = waiting
+                    waiting.sender = sender_session
+                    paired_viewer = waiting
         else:
             if requested_session_id:
                 sender = senders.get(requested_session_id)
@@ -222,11 +276,14 @@ async def websocket_handler(request: web.Request) -> web.StreamResponse:
                     viewer_connection = ViewerConnection(ws=ws, room_id=room_id)
                     waiting_viewers[room_id] = viewer_connection
 
+    for old_ws in old_sockets_to_close:
+        close_socket_soon(old_ws)
+
     try:
         await ws.prepare(request)
     except Exception:
         async with state_lock:
-            if sender_session is not None:
+            if sender_session is not None and not sender_session.superseded:
                 if senders.get(sender_session.session_id) is sender_session:
                     del senders[sender_session.session_id]
                 if paired_viewer is not None:
@@ -294,7 +351,7 @@ async def websocket_handler(request: web.Request) -> web.StreamResponse:
         departed_role = role
 
         async with state_lock:
-            if sender_session is not None:
+            if sender_session is not None and not sender_session.superseded:
                 if senders.get(sender_session.session_id) is sender_session:
                     del senders[sender_session.session_id]
                 viewer = sender_session.viewer

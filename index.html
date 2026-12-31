@@ -145,6 +145,8 @@
     let sessionsCache = [];
     let sessionsRequestInFlight = false;
     let connectionToken = 0;
+    let viewerReconnectTimer = null;
+    let viewerReconnectAttempt = 0;
 
     roomInput.value = currentRoom;
 
@@ -154,6 +156,31 @@
 
     function setStatus(text) {
       statusEl.textContent = text;
+    }
+
+    function clearViewerReconnect() {
+      if (viewerReconnectTimer) {
+        clearTimeout(viewerReconnectTimer);
+        viewerReconnectTimer = null;
+      }
+    }
+
+    function scheduleViewerReconnect(reason) {
+      if (viewerReconnectTimer) return;
+      const token = connectionToken;
+      const delay = Math.min(1000 * Math.pow(2, viewerReconnectAttempt), 10000);
+      viewerReconnectAttempt++;
+      setStatus(`جاري إعادة الاتصال... (${reason})`);
+      viewerReconnectTimer = setTimeout(() => {
+        viewerReconnectTimer = null;
+        if (token !== connectionToken) return;
+        connectViewer({
+          roomId: currentRoom,
+          sessionId: selectedSessionId,
+          deviceName: selectedDeviceName,
+          updateUrl: false
+        });
+      }, delay);
     }
 
     function sendSignal(message) {
@@ -267,7 +294,29 @@
 
     async function handleOffer(message, token) {
       if (token !== connectionToken) return;
-      if (!pc) pc = createPeerConnection();
+
+      // A new offer (for example after the sender reconnected) deserves a
+      // fresh PeerConnection so ICE and media renegotiate cleanly.
+      if (pc) {
+        try {
+          pc.onicecandidate = null;
+          pc.ontrack = null;
+          pc.onconnectionstatechange = null;
+          pc.close();
+        } catch (error) {
+          console.warn("pc close failed", error);
+        }
+        pc = null;
+      }
+      if (remoteVideo.srcObject) {
+        try {
+          remoteVideo.srcObject.getTracks().forEach((track) => track.stop());
+        } catch (error) {
+          console.warn("track stop failed", error);
+        }
+        remoteVideo.srcObject = null;
+      }
+      pc = createPeerConnection();
 
       let sdp = message.sdp ?? message.description ?? message.payload;
       if (typeof sdp === "string") {
@@ -318,6 +367,7 @@
       const room = (roomId || "").trim();
       if (!room) return;
 
+      clearViewerReconnect();
       const token = ++connectionToken;
       currentRoom = room;
       roomInput.value = room;
@@ -341,6 +391,7 @@
 
       socket.onopen = () => {
         if (token !== connectionToken || ws !== socket) return;
+        viewerReconnectAttempt = 0;
         setStatus(`متصل بخادم الإشارات، بانتظار بث ${label}...`);
       };
 
@@ -360,12 +411,19 @@
             await handleIceCandidate(message, token);
           } else if (message.type === "peer-joined") {
             if (token !== connectionToken) return;
-            setStatus("انضم الـ sender، بانتظار الـ offer...");
+            if (message.role === "sender") {
+              setStatus("انضم الـ sender، بانتظار الـ offer...");
+            } else {
+              setStatus("انضم الـ viewer...");
+            }
           } else if (message.type === "peer-left") {
             if (token !== connectionToken) return;
             if (message.role === "sender") {
               if (pc) {
                 try {
+                  pc.onicecandidate = null;
+                  pc.ontrack = null;
+                  pc.onconnectionstatechange = null;
                   pc.close();
                 } catch (error) {
                   console.warn("pc close failed", error);
@@ -374,8 +432,11 @@
                 pendingCandidates = [];
                 remoteVideo.srcObject = null;
               }
+              setStatus("غادر الـ sender، جاري إعادة الاتصال...");
+              scheduleViewerReconnect("غادر الـ sender");
+            } else {
+              setStatus("غادر الـ viewer");
             }
-            setStatus("غادر الـ sender");
           } else if (message.type === "error") {
             setStatus("خطأ: " + (message.message || "غير معروف"));
           }
@@ -390,6 +451,7 @@
         ws = null;
         const detail = event.reason ? ` (${event.code}: ${event.reason})` : ` (${event.code})`;
         setStatus(`انقطع الاتصال بخادم الإشارات${detail}`);
+        scheduleViewerReconnect("انقطاع خادم الإشارات");
       };
 
       socket.onerror = () => {
