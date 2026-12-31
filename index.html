@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PermSandbox Viewer</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 16px;
+      background: #111;
+      color: #eee;
+      font-family: system-ui, sans-serif;
+    }
+    h1 {
+      font-size: 1.1rem;
+      margin: 0 0 12px;
+    }
+    form {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    input, button {
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid #444;
+      background: #222;
+      color: #eee;
+    }
+    button {
+      cursor: pointer;
+    }
+    video {
+      width: 100%;
+      max-height: 80vh;
+      background: #000;
+      border-radius: 8px;
+    }
+    #status {
+      margin-bottom: 12px;
+      color: #9ad;
+    }
+  </style>
+</head>
+<body>
+  <h1>بث الشاشة - Viewer</h1>
+  <form id="roomForm">
+    <input id="roomInput" name="roomId" placeholder="roomId" required />
+    <button type="submit">انضمام</button>
+  </form>
+  <div id="status">جارٍ الاتصال...</div>
+  <video id="remoteVideo" autoplay playsinline controls muted></video>
+
+  <script>
+    const params = new URLSearchParams(location.search);
+    const roomInput = document.getElementById("roomInput");
+    const roomForm = document.getElementById("roomForm");
+    const statusEl = document.getElementById("status");
+    const remoteVideo = document.getElementById("remoteVideo");
+
+    let currentRoom = params.get("roomId") || params.get("room") || "demo";
+    roomInput.value = currentRoom;
+
+    roomForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const value = roomInput.value.trim();
+      if (!value) return;
+      const url = new URL(location.href);
+      url.searchParams.set("roomId", value);
+      location.href = url.toString();
+    });
+
+    const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = `${wsProtocol}//${location.host}/ws?roomId=${encodeURIComponent(currentRoom)}&role=viewer`;
+
+    let ws = null;
+    let pc = null;
+    let pendingCandidates = [];
+
+    function setStatus(text) {
+      statusEl.textContent = text;
+    }
+
+    function sendSignal(message) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(message));
+      }
+    }
+
+    function createPeerConnection() {
+      const connection = new RTCPeerConnection({
+        iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+      });
+
+      connection.ontrack = (event) => {
+        if (event.streams && event.streams[0]) {
+          remoteVideo.srcObject = event.streams[0];
+        } else {
+          if (!remoteVideo.srcObject) {
+            remoteVideo.srcObject = new MediaStream();
+          }
+          remoteVideo.srcObject.addTrack(event.track);
+        }
+        remoteVideo.play().catch(() => {});
+        setStatus("يتم عرض البث");
+      };
+
+      connection.onicecandidate = (event) => {
+        if (event.candidate) {
+          sendSignal({ type: "ice-candidate", candidate: event.candidate.toJSON() });
+        }
+      };
+
+      connection.onconnectionstatechange = () => {
+        if (connection.connectionState === "connected") {
+          setStatus("متصل بالبث");
+        } else if (
+          connection.connectionState === "failed" ||
+          connection.connectionState === "disconnected" ||
+          connection.connectionState === "closed"
+        ) {
+          setStatus("انقطع الاتصال: " + connection.connectionState);
+        }
+      };
+
+      return connection;
+    }
+
+    async function flushPendingCandidates() {
+      if (!pc || !pc.remoteDescription) return;
+      const candidates = pendingCandidates;
+      pendingCandidates = [];
+      for (const candidate of candidates) {
+        try {
+          await pc.addIceCandidate(candidate);
+        } catch (error) {
+          console.warn("addIceCandidate failed", error);
+        }
+      }
+    }
+
+    async function handleOffer(message) {
+      if (!pc) pc = createPeerConnection();
+
+      let sdp = message.sdp ?? message.description ?? message.payload;
+      if (typeof sdp === "string") {
+        sdp = { type: "offer", sdp };
+      } else if (sdp && !sdp.type) {
+        sdp = { type: "offer", sdp: sdp.sdp ?? sdp };
+      }
+
+      await pc.setRemoteDescription(sdp);
+      await flushPendingCandidates();
+
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      sendSignal({ type: "answer", sdp: answer });
+      setStatus("تم إرسال الـ answer، بانتظار الفيديو...");
+    }
+
+    async function handleIceCandidate(message) {
+      const candidate = message.candidate ?? message.payload;
+      if (!candidate) return;
+
+      if (!pc || !pc.remoteDescription) {
+        pendingCandidates.push(candidate);
+        return;
+      }
+      try {
+        await pc.addIceCandidate(candidate);
+      } catch (error) {
+        console.warn("addIceCandidate failed", error);
+      }
+    }
+
+    function connect() {
+      setStatus("جارٍ الاتصال بالخادم...");
+      ws = new WebSocket(wsUrl);
+
+      ws.onopen = () => {
+        setStatus("متصل بخادم الإشارات، بانتظار الـ sender...");
+      };
+
+      ws.onmessage = async (event) => {
+        let message;
+        try {
+          message = JSON.parse(event.data);
+        } catch (error) {
+          return;
+        }
+
+        try {
+          if (message.type === "offer") {
+            await handleOffer(message);
+          } else if (message.type === "ice-candidate") {
+            await handleIceCandidate(message);
+          } else if (message.type === "peer-joined") {
+            setStatus("انضم الـ sender، بانتظار الـ offer...");
+          } else if (message.type === "peer-left") {
+            setStatus("غادر الـ sender");
+          } else if (message.type === "error") {
+            setStatus("خطأ: " + (message.message || "غير معروف"));
+          }
+        } catch (error) {
+          console.error(error);
+          setStatus("خطأ في الإشارات: " + error.message);
+        }
+      };
+
+      ws.onclose = () => {
+        setStatus("انقطع الاتصال بخادم الإشارات");
+      };
+
+      ws.onerror = () => {
+        setStatus("خطأ في الاتصال بخادم الإشارات");
+      };
+    }
+
+    connect();
+  </script>
+</body>
+</html>
