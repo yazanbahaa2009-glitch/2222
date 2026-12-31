@@ -59,7 +59,7 @@
     const statusEl = document.getElementById("status");
     const remoteVideo = document.getElementById("remoteVideo");
 
-    let currentRoom = params.get("roomId") || params.get("room") || "demo";
+    let currentRoom = (params.get("roomId") || params.get("room") || "demo").trim() || "demo";
     roomInput.value = currentRoom;
 
     roomForm.addEventListener("submit", (event) => {
@@ -208,12 +208,13 @@
         }
       };
 
-      ws.onclose = () => {
-        setStatus("انقطع الاتصال بخادم الإشارات");
+      ws.onclose = (event) => {
+        const detail = event.reason ? ` (${event.code}: ${event.reason})` : ` (${event.code})`;
+        setStatus(`انقطع الاتصال بخادم الإشارات${detail}`);
       };
 
       ws.onerror = () => {
-        setStatus("خطأ في الاتصال بخادم الإشارات");
+        setStatus(`خطأ في الاتصال بخادم الإشارات: ${wsUrl}`);
       };
     }
 

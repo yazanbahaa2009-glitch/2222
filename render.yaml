@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: two22-k7t1
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    healthCheckPath: /healthz
+    autoDeploy: true

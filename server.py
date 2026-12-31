@@ -43,8 +43,20 @@ async def index(request: web.Request) -> web.FileResponse:
     return web.FileResponse(BASE_DIR / "index.html")
 
 
+async def health(request: web.Request) -> web.Response:
+    return web.json_response({"status": "ok", "service": "signaling-server"})
+
+
 async def websocket_handler(request: web.Request) -> web.StreamResponse:
-    room_id = (request.query.get("roomId") or request.query.get("room") or "").strip()
+    if request.headers.get("Upgrade", "").lower() != "websocket":
+        raise web.HTTPUpgradeRequired(text="WebSocket upgrade required")
+
+    room_id = (
+        request.query.get("roomId")
+        or request.query.get("room")
+        or request.query.get("room_id")
+        or ""
+    ).strip()
     role = (request.query.get("role") or "").strip().lower()
 
     if not room_id:
@@ -138,6 +150,9 @@ def create_app() -> web.Application:
     app.router.add_get("/", index)
     app.router.add_get("/index.html", index)
     app.router.add_get("/ws", websocket_handler)
+    app.router.add_get("/ws/", websocket_handler)
+    app.router.add_get("/health", health)
+    app.router.add_get("/healthz", health)
     return app
 
 
