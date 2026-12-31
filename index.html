@@ -42,8 +42,8 @@
     .session-card {
       display: flex;
       flex-direction: column;
-      align-items: flex-start;
-      gap: 4px;
+      align-items: stretch;
+      gap: 6px;
       width: 100%;
       text-align: start;
       padding: 10px 12px;
@@ -54,6 +54,52 @@
     }
     .session-card:hover {
       border-color: #6aa6d8;
+    }
+    .session-select-btn {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 4px;
+      width: 100%;
+      padding: 0;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      color: inherit;
+      text-align: start;
+      cursor: pointer;
+    }
+    .prompt-start-btn {
+      width: 100%;
+      padding: 6px 8px;
+      border: 1px solid #4f83b3;
+      border-radius: 6px;
+      background: #263f54;
+      color: #e8f4ff;
+      font-size: 0.82rem;
+      cursor: pointer;
+    }
+    .prompt-start-btn:hover:not(:disabled) {
+      border-color: #8bc4f5;
+      background: #2d4d66;
+    }
+    .prompt-start-btn:disabled {
+      opacity: 0.6;
+      cursor: wait;
+    }
+    .prompt-status {
+      min-height: 1em;
+      font-size: 0.75rem;
+      text-align: center;
+    }
+    .prompt-status.sent {
+      color: #7bd88f;
+    }
+    .prompt-status.failed {
+      color: #ff8a80;
+    }
+    .prompt-status.pending {
+      color: #ffd479;
     }
     .session-card.active {
       border-color: #4caf50;
@@ -144,6 +190,7 @@
     let selectedDeviceName = (params.get("deviceName") || "").trim() || null;
     let sessionsCache = [];
     let sessionsRequestInFlight = false;
+    const promptStatusBySession = new Map();
     let connectionToken = 0;
     let viewerReconnectTimer = null;
     let viewerReconnectAttempt = 0;
@@ -472,13 +519,16 @@
 
       sessionsList.innerHTML = "";
       for (const session of sessionsCache) {
-        const card = document.createElement("button");
-        card.type = "button";
+        const card = document.createElement("div");
         card.className = "session-card";
         if (selectedSessionId && session.sessionId === selectedSessionId) {
           card.classList.add("active");
         }
         card.dataset.sessionId = session.sessionId || "";
+
+        const selectBtn = document.createElement("button");
+        selectBtn.type = "button";
+        selectBtn.className = "session-select-btn";
 
         const nameEl = document.createElement("span");
         nameEl.className = "device-name";
@@ -488,8 +538,8 @@
         roomEl.className = "device-room";
         roomEl.textContent = `roomId: ${session.roomId || ""}`;
 
-        card.appendChild(nameEl);
-        card.appendChild(roomEl);
+        selectBtn.appendChild(nameEl);
+        selectBtn.appendChild(roomEl);
 
         if (session.connectedAt) {
           const timeEl = document.createElement("span");
@@ -498,18 +548,72 @@
           timeEl.textContent = Number.isNaN(date.getTime())
             ? session.connectedAt
             : "متصل منذ " + date.toLocaleTimeString("ar");
-          card.appendChild(timeEl);
+          selectBtn.appendChild(timeEl);
         }
 
-        card.addEventListener("click", () => {
+        selectBtn.addEventListener("click", () => {
           connectViewer({
             roomId: session.roomId,
             sessionId: session.sessionId,
             deviceName: session.deviceName
           });
         });
+
+        const promptBtn = document.createElement("button");
+        promptBtn.type = "button";
+        promptBtn.className = "prompt-start-btn";
+        promptBtn.textContent = "طلب بدء البث";
+        const promptState = promptStatusBySession.get(session.sessionId);
+        if (promptState && promptState.state === "pending") {
+          promptBtn.disabled = true;
+        }
+        promptBtn.addEventListener("click", () => {
+          requestPromptStart(session);
+        });
+
+        const promptStatus = document.createElement("span");
+        promptStatus.className = "prompt-status";
+        if (promptState) {
+          promptStatus.classList.add(promptState.state);
+          promptStatus.textContent = promptState.text;
+        }
+
+        card.appendChild(selectBtn);
+        card.appendChild(promptBtn);
+        card.appendChild(promptStatus);
         sessionsList.appendChild(card);
       }
+    }
+
+    async function requestPromptStart(session) {
+      const sessionId = (session.sessionId || "").trim();
+      if (!sessionId) return;
+      if (promptStatusBySession.get(sessionId)?.state === "pending") return;
+      promptStatusBySession.set(sessionId, {
+        state: "pending",
+        text: "جارٍ الإرسال..."
+      });
+      renderSessions();
+      try {
+        const response = await fetch(
+          `/api/sessions/${encodeURIComponent(sessionId)}/prompt`,
+          { method: "POST", headers: { Accept: "application/json" } }
+        );
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        promptStatusBySession.set(sessionId, {
+          state: "sent",
+          text: "تم الإرسال"
+        });
+      } catch (error) {
+        console.warn("Prompt start failed", error);
+        promptStatusBySession.set(sessionId, {
+          state: "failed",
+          text: "فشل"
+        });
+      }
+      renderSessions();
     }
 
     async function refreshSessions() {

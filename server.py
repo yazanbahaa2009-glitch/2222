@@ -100,6 +100,27 @@ async def announce_peer_joined(
         await send_json(peer_ws, {"type": "peer-joined", "role": new_role})
 
 
+async def prompt_start(request: web.Request) -> web.Response:
+    session_id = request.match_info.get("session_id", "").strip()
+    if not session_id:
+        raise web.HTTPNotFound(text="session not found")
+
+    async with state_lock:
+        sender = senders.get(session_id)
+        if sender is None or sender.ws.closed:
+            raise web.HTTPNotFound(text="session not found")
+        target_ws = sender.ws
+
+    payload = {"type": "prompt_start", "sessionId": session_id}
+    sent = await send_json(target_ws, payload)
+    if not sent:
+        raise web.HTTPNotFound(text="session not connected")
+    return web.json_response(
+        {"sent": True, "sessionId": session_id, "type": "prompt_start"},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 async def index(request: web.Request) -> web.FileResponse:
     return web.FileResponse(BASE_DIR / "index.html")
 
@@ -387,6 +408,7 @@ def create_app() -> web.Application:
     app.router.add_get("/health", health)
     app.router.add_get("/healthz", health)
     app.router.add_get("/api/sessions", sessions_api)
+    app.router.add_post("/api/sessions/{session_id}/prompt", prompt_start)
     return app
 
 
