@@ -261,7 +261,7 @@ class MainActivity : ComponentActivity() {
         val hotspotSize = (12 * resources.displayMetrics.density).toInt()
         val hotspot = View(this).apply {
             layoutParams = FrameLayout.LayoutParams(hotspotSize, hotspotSize, Gravity.TOP or Gravity.END)
-            setBackgroundColor(Color.parseColor("#80000000"))
+            setBackgroundColor(Color.parseColor("#80AAAAAA"))
             setOnClickListener {
                 showDevSettings = !showDevSettings
                 refreshContent()
