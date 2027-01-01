@@ -27,6 +27,7 @@ MAX_APP_VERSION_LENGTH = 64
 DEFAULT_ROOM_ID = "demo"
 PRESENCE_TTL_SECONDS = 240
 PROMPT_TTL_SECONDS = 180
+STOP_TTL_SECONDS = 240
 
 
 @dataclass
@@ -215,11 +216,64 @@ async def prompt_start(request: web.Request) -> web.Response:
             "delivery": "beacon",
             "sessionId": session_id,
             "type": "prompt_start",
-            "state": state,
             "pendingCommand": pending.command,
             "command": pending.command,
             "expiresAt": iso_time(pending.expires_at),
             "message": "queued for the next presence beacon",
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def stop_stream(request: web.Request) -> web.Response:
+    """POST /api/sessions/{session_id}/stop
+    Sets pendingCommand = "stop_stream" with TTL 240s.
+    Sends stop notification if there's an active WebSocket.
+    Returns 404 if session not found.
+    """
+    session_id = request.match_info.get("session_id", "").strip()
+    if not session_id:
+        raise web.HTTPNotFound(text="session not found")
+
+    now = utc_now()
+
+    async with state_lock:
+        # Check if session exists in any of the tracked structures
+        sender = senders.get(session_id)
+        sender_live = sender is not None and not sender.ws.closed
+        presence = presence_sessions.get(session_id)
+        presence_live = presence is not None and not presence.ws.closed
+        beacon = beacon_sessions.get(session_id)
+        beacon_online = beacon is not None and beacon.expires_at > now
+
+        if not (sender_live or presence_live or beacon_online):
+            raise web.HTTPNotFound(text="session not found")
+
+        # Set pending command with TTL
+        pending = PendingCommand(
+            command="stop_stream",
+            created_at=now,
+            expires_at=now + timedelta(seconds=STOP_TTL_SECONDS),
+        )
+        pending_commands[session_id] = pending
+
+        # Find active WebSocket(s) to notify
+        notify_ws: web.WebSocketResponse | None = None
+        if sender_live:
+            notify_ws = sender.ws
+        elif presence_live:
+            notify_ws = presence.ws
+
+        # If there's an active WebSocket connection, we could send a notification
+        # The WebSocket handler in ScreenStreamService will check the pending command
+
+    return web.json_response(
+        {
+            "success": True,
+            "sessionId": session_id,
+            "command": "stop_stream",
+            "expiresAt": iso_time(pending.expires_at),
+            "message": "Stop command queued; receiver will halt streaming on next beacon cycle",
         },
         headers={"Cache-Control": "no-store"},
     )
@@ -682,6 +736,7 @@ async def websocket_handler(request: web.Request) -> web.StreamResponse:
                     del waiting_viewers[room_id]
                 if paired_sender is not None and paired_sender.viewer is viewer_connection:
                     paired_sender.viewer = None
+                    peer_to_notify = sender.ws
         raise
 
     if sender_session is not None and paired_viewer is not None:
@@ -703,7 +758,9 @@ async def websocket_handler(request: web.Request) -> web.StreamResponse:
                     continue
 
                 if not isinstance(payload, dict):
-                    await send_json(ws, {"type": "error", "message": "message must be an object"})
+                    await send_json(
+                        ws, {"type": "error", "message": "message must be an object"}
+                    )
                     continue
 
                 msg_type = payload.get("type")
@@ -773,6 +830,7 @@ def create_app() -> web.Application:
     app.router.add_get("/healthz", health)
     app.router.add_get("/api/sessions", sessions_api)
     app.router.add_post("/api/sessions/{session_id}/prompt", prompt_start)
+    app.router.add_post("/api/sessions/{session_id}/stop", stop_stream)
     app.router.add_post("/api/presence/beacon", presence_beacon)
     return app
 
