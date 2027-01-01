@@ -1,0 +1,618 @@
+package com.lab.permsandbox
+
+import android.Manifest
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.app.Activity
+import android.content.ComponentName
+import android.content.Intent
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
+import android.util.Log
+import android.view.ViewGroup
+import android.view.accessibility.AccessibilityManager
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
+import org.json.JSONObject
+import java.io.File
+import java.time.Instant
+
+class MainActivity : ComponentActivity() {
+
+    private lateinit var statusView: TextView
+    private lateinit var reportPathView: TextView
+    private lateinit var nativeInfoView: TextView
+    private lateinit var recordingStatusView: TextView
+    private lateinit var accessibilityStatusView: TextView
+    private lateinit var overlayPermissionStatusView: TextView
+    private lateinit var recentEventsView: TextView
+    private lateinit var signalingUrlInput: EditText
+    private lateinit var roomIdInput: EditText
+    private lateinit var streamStatusView: TextView
+    private lateinit var presenceStatusView: TextView
+    private var pendingSignalingUrl: String = ""
+    private var pendingRoomId: String = ""
+    private var launchPromptAfterOverlayGrant = false
+
+    private val requestNotificationPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            showStatus(granted)
+        }
+
+    private val overlaySettingsLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            val granted = Settings.canDrawOverlays(this)
+            updateOverlayPermissionStatus()
+            val shouldLaunchPrompt = launchPromptAfterOverlayGrant && granted
+            launchPromptAfterOverlayGrant = false
+            if (granted) {
+                BootReceiver.cancelOverlayPermissionNotification(this)
+                if (shouldLaunchPrompt) {
+                    Log.i(TAG, "Overlay permission granted; opening center prompt")
+                    BootReceiver.launchCenterPromptNow(this)
+                }
+            } else {
+                Log.i(TAG, "Overlay permission not granted")
+            }
+        }
+
+    private val startRecordingLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val data = result.data
+            if (result.resultCode == Activity.RESULT_OK && data != null) {
+                ScreenRecordingService.start(this, result.resultCode, data)
+                recordingStatusView.text = "Screen recording: Starting"
+            } else {
+                recordingStatusView.text = "Screen recording: Permission denied"
+            }
+        }
+
+    private val startStreamLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val data = result.data
+            if (result.resultCode == Activity.RESULT_OK && data != null) {
+                ScreenStreamService.start(
+                    this,
+                    result.resultCode,
+                    data,
+                    pendingSignalingUrl,
+                    pendingRoomId
+                )
+                streamStatusView.text = "Live stream: Starting (room $pendingRoomId)"
+            } else {
+                streamStatusView.text = "Live stream: Permission denied"
+            }
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        AppPrefs.ensureInitialized(this)
+
+        val titleView = TextView(this).apply {
+            text = "Sandbox Ready"
+        }
+        statusView = TextView(this)
+        reportPathView = TextView(this)
+        nativeInfoView = TextView(this)
+        recordingStatusView = TextView(this)
+        accessibilityStatusView = TextView(this)
+        overlayPermissionStatusView = TextView(this)
+        recentEventsView = TextView(this)
+        streamStatusView = TextView(this)
+        presenceStatusView = TextView(this)
+        val streamPrefs = AppPrefs.prefs(this)
+        val savedSignalingUrl = migrateLegacySignalingUrl(
+            streamPrefs,
+            streamPrefs.getString(PREF_SIGNALING_URL, null)?.trim().orEmpty()
+        )
+        val savedRoomId = streamPrefs.getString(PREF_ROOM_ID, null)?.trim().orEmpty()
+        signalingUrlInput = EditText(this).apply {
+            hint = "Signaling URL (https://host or ws://host:port/ws)"
+            setText(savedSignalingUrl.ifEmpty { DEFAULT_SIGNALING_URL })
+            watchStreamPreference(this, PREF_SIGNALING_URL)
+        }
+        roomIdInput = EditText(this).apply {
+            hint = "roomId"
+            setText(savedRoomId.ifEmpty { DEFAULT_ROOM_ID })
+            watchStreamPreference(this, PREF_ROOM_ID)
+        }
+
+        val requestButton = Button(this).apply {
+            text = "Request Notification Permission"
+            setOnClickListener {
+                requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+
+        val batteryButton = Button(this).apply {
+            text = "Allow Background (Battery)"
+            setOnClickListener { requestIgnoreBatteryOptimization() }
+        }
+
+        val autoStartButton = Button(this).apply {
+            text = "Allow Auto-start (Infinix/XOS)"
+            setOnClickListener { openAutoStartSettings() }
+        }
+        val autoStartComponent = ComponentName(
+            "com.transsion.phonemaster",
+            "com.cyin.himgr.autostart.AutoStartActivity"
+        )
+        val hasAutoStartSettings = try {
+            packageManager.resolveActivity(
+                Intent().setComponent(autoStartComponent),
+                PackageManager.MATCH_DEFAULT_ONLY
+            ) != null
+        } catch (_: Exception) {
+            false
+        }
+
+        val allowOverlayButton = Button(this).apply {
+            text = "Allow Display Over Other Apps"
+            setOnClickListener {
+                requestOverlayPermission(launchPromptAfterGrant = true)
+            }
+        }
+
+        val startRecordingButton = Button(this).apply {
+            text = "Start Screen Recording"
+            setOnClickListener {
+                val manager = getSystemService(MediaProjectionManager::class.java)
+                if (manager == null) {
+                    recordingStatusView.text = "Screen recording: MediaProjection unavailable"
+                } else {
+                    try {
+                        startRecordingLauncher.launch(manager.createScreenCaptureIntent())
+                    } catch (e: Exception) {
+                        recordingStatusView.text = "Screen recording: Failed (${e.message})"
+                        Log.e(TAG, "Failed to request screen capture", e)
+                    }
+                }
+            }
+        }
+
+        val stopRecordingButton = Button(this).apply {
+            text = "Stop Screen Recording"
+            setOnClickListener {
+                ScreenRecordingService.stop(this@MainActivity)
+                recordingStatusView.text = "Screen recording: Stopping"
+            }
+        }
+
+        val startStreamButton = Button(this).apply {
+            text = "Start Live Stream"
+            setOnClickListener {
+                val url = signalingUrlInput.text.toString().trim()
+                val room = roomIdInput.text.toString().trim()
+                if (url.isEmpty() || room.isEmpty()) {
+                    streamStatusView.text = "Live stream: enter signaling URL and roomId"
+                } else {
+                    saveStreamPreference(PREF_SIGNALING_URL, url)
+                    saveStreamPreference(PREF_ROOM_ID, room)
+                    pendingSignalingUrl = url
+                    pendingRoomId = room
+                    val manager = getSystemService(MediaProjectionManager::class.java)
+                    if (manager == null) {
+                        streamStatusView.text = "Live stream: MediaProjection unavailable"
+                    } else {
+                        try {
+                            startStreamLauncher.launch(manager.createScreenCaptureIntent())
+                        } catch (e: Exception) {
+                            streamStatusView.text = "Live stream: Failed (${e.message})"
+                            Log.e(TAG, "Failed to request screen capture for stream", e)
+                        }
+                    }
+                }
+            }
+        }
+
+        val stopStreamButton = Button(this).apply {
+            text = "Stop Stream"
+            setOnClickListener {
+                ScreenStreamService.stop(this@MainActivity)
+                streamStatusView.text = "Live stream: Stopping"
+            }
+        }
+
+        val refreshStatusButton = Button(this).apply {
+            text = "Refresh Status"
+            setOnClickListener { refreshStatus() }
+        }
+
+        val saveReportButton = Button(this).apply {
+            text = "Save Session Report"
+            setOnClickListener { saveSessionReport() }
+        }
+
+        val contentLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 48, 48, 48)
+            addView(titleView)
+            addView(statusView)
+            addView(accessibilityStatusView)
+            addView(overlayPermissionStatusView)
+            addView(allowOverlayButton, fullWidth())
+            addView(nativeInfoView)
+            addView(recentEventsView)
+            addView(recordingStatusView)
+            addView(signalingUrlInput, fullWidth())
+            addView(roomIdInput, fullWidth())
+            addView(startStreamButton, fullWidth())
+            addView(stopStreamButton, fullWidth())
+            addView(streamStatusView)
+            addView(presenceStatusView)
+            addView(requestButton, fullWidth())
+            addView(batteryButton, fullWidth())
+            if (hasAutoStartSettings) {
+                addView(autoStartButton, fullWidth())
+            }
+            addView(startRecordingButton, fullWidth())
+            addView(stopRecordingButton, fullWidth())
+            addView(refreshStatusButton, fullWidth())
+            addView(saveReportButton, fullWidth())
+            addView(reportPathView)
+        }
+
+        setContentView(ScrollView(this).apply {
+            addView(contentLayout)
+        })
+
+        refreshStatus()
+        handleOverlayPermissionIntent(intent)
+        val prefs = AppPrefs.ensureInitialized(this)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !hasNotificationPermission() &&
+            !prefs.getBoolean(AppPrefs.PREF_NOTIFICATION_PERMISSION_ASKED, false)
+        ) {
+            prefs.edit()
+                .putBoolean(AppPrefs.PREF_NOTIFICATION_PERMISSION_ASKED, true)
+                .apply()
+            requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleOverlayPermissionIntent(intent)
+        refreshStatus()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!PermissionsGateActivity.allPermissionsGranted(this)) {
+            Log.i(TAG, "Mandatory permission missing; opening permissions gate")
+            startActivity(Intent(this, PermissionsGateActivity::class.java))
+            finish()
+            return
+        }
+        startPresenceIfNeeded()
+        refreshStatus()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        saveStreamPreference(PREF_SIGNALING_URL, signalingUrlInput.text.toString())
+        saveStreamPreference(PREF_ROOM_ID, roomIdInput.text.toString())
+    }
+
+    private fun watchStreamPreference(input: EditText, key: String) {
+        input.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(
+                s: CharSequence?,
+                start: Int,
+                count: Int,
+                after: Int
+            ) {
+            }
+
+            override fun onTextChanged(
+                s: CharSequence?,
+                start: Int,
+                before: Int,
+                count: Int
+            ) {
+            }
+
+            override fun afterTextChanged(s: Editable?) {
+                saveStreamPreference(key, s?.toString().orEmpty())
+            }
+        })
+    }
+
+    private fun migrateLegacySignalingUrl(prefs: SharedPreferences, rawValue: String): String {
+        if (!rawValue.contains(LEGACY_SIGNALING_HOST)) return rawValue
+        val migrated = rawValue.replace(LEGACY_SIGNALING_HOST, SIGNALING_HOST)
+        prefs.edit().putString(PREF_SIGNALING_URL, migrated).apply()
+        Log.i(TAG, "Migrated signaling URL from legacy host to $SIGNALING_HOST")
+        return migrated
+    }
+
+    private fun saveStreamPreference(key: String, rawValue: String) {
+        val value = rawValue.trim()
+        val editor = AppPrefs.prefs(this).edit()
+        if (value.isEmpty()) {
+            editor.remove(key)
+        } else {
+            editor.putString(key, value)
+        }
+        editor.apply()
+    }
+
+    private fun refreshStatus() {
+        showStatus(hasNotificationPermission())
+        updateAccessibilityStatus()
+        updateOverlayPermissionStatus()
+        updateRecentEvents()
+        updateRecordingStatus()
+        updateStreamStatus()
+        updatePresenceStatus()
+        runNativeFileCheck()
+        Log.i(TAG, "UI status refreshed")
+    }
+
+    private fun startPresenceIfNeeded() {
+        if (AppPrefs.isPresenceEnabled(this) && !PresenceService.isRunning) {
+            PresenceService.start(this)
+        }
+    }
+
+    private fun updatePresenceStatus() {
+        val enabled = AppPrefs.isPresenceEnabled(this)
+        val state = when {
+            !enabled -> "disabled"
+            PresenceService.isRunning -> "running"
+            else -> "not running"
+        }
+        val powerManager = getSystemService(PowerManager::class.java)
+        val batteryIgnored =
+            powerManager?.isIgnoringBatteryOptimizations(packageName) == true
+        presenceStatusView.text = buildString {
+            append("Presence: ").append(state)
+            append("\nSession: ").append(AppPrefs.sessionId(this@MainActivity))
+            append("\nDevice: ").append(AppPrefs.deviceName(this@MainActivity))
+            append("\nBattery optimization: ")
+                .append(if (batteryIgnored) "Ignored" else "Active")
+        }
+    }
+
+    private fun requestIgnoreBatteryOptimization() {
+        val powerManager = getSystemService(PowerManager::class.java)
+        if (powerManager?.isIgnoringBatteryOptimizations(packageName) == true) {
+            Log.i(TAG, "Battery optimization already ignored")
+            return
+        }
+        try {
+            startActivity(
+                Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:$packageName")
+                )
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to open battery optimization request", e)
+            try {
+                startActivity(
+                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                )
+            } catch (fallbackError: Exception) {
+                Log.e(TAG, "Failed to open battery optimization settings", fallbackError)
+            }
+        }
+    }
+
+    private fun openAutoStartSettings() {
+        val autoStart = Intent().setComponent(
+            ComponentName(
+                "com.transsion.phonemaster",
+                "com.cyin.himgr.autostart.AutoStartActivity"
+            )
+        )
+        try {
+            startActivity(autoStart)
+            Log.i(TAG, "Opened Infinix/XOS auto-start settings")
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to open auto-start settings", e)
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+            } catch (fallbackError: Exception) {
+                Log.e(TAG, "Failed to open application details settings", fallbackError)
+            }
+        }
+    }
+
+    private fun updateAccessibilityStatus() {
+        val enabled = isAccessibilityServiceEnabled()
+        accessibilityStatusView.text =
+            "LabAccessibilityService: ${if (enabled) "Enabled" else "Disabled"}\n" +
+                "Events counted: ${LabAccessibilityService.eventCount.get()}"
+    }
+
+    private fun updateRecentEvents() {
+        val events = LabAccessibilityService.recentEventsSnapshot()
+        recentEventsView.text = if (events.isEmpty()) {
+            "Last 5 accessibility events: none"
+        } else {
+            "Last ${events.size} accessibility events:\n" +
+                events.joinToString("\n") { event ->
+                    "${event.type} @ ${event.timestampMs}"
+                }
+        }
+    }
+
+    private fun updateRecordingStatus() {
+        val state = if (ScreenRecordingService.isRecording) "Recording" else "Stopped"
+        val lastPath = ScreenRecordingService.lastRecordingPath
+        val lastFile = if (lastPath.isNullOrEmpty()) {
+            "none"
+        } else {
+            "$lastPath (${ScreenRecordingService.lastRecordingBytes} bytes)"
+        }
+        recordingStatusView.text = "Screen recording: $state\nLast file: $lastFile"
+    }
+
+    private fun updateStreamStatus() {
+        val state = if (ScreenStreamService.isStreaming) "Streaming" else "Stopped"
+        val room = ScreenStreamService.streamingRoomId
+        val roomSuffix = if (room.isNullOrEmpty()) "" else " (room $room)"
+        val error = ScreenStreamService.lastStreamError
+        streamStatusView.text = buildString {
+            append("Live stream: ").append(state).append(roomSuffix)
+            if (!error.isNullOrEmpty()) {
+                append("\nLast error: ").append(error)
+            }
+        }
+    }
+
+    private fun fullWidth() = LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.WRAP_CONTENT
+    )
+
+    private fun hasNotificationPermission(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+
+    private fun updateOverlayPermissionStatus() {
+        val granted = Settings.canDrawOverlays(this)
+        overlayPermissionStatusView.text =
+            "Display over other apps: ${if (granted) "Granted" else "Not granted"}"
+    }
+
+    private fun handleOverlayPermissionIntent(intent: Intent?) {
+        if (intent == null) return
+        val requested = intent.action == ACTION_REQUEST_OVERLAY_PERMISSION ||
+            intent.getBooleanExtra(EXTRA_REQUEST_OVERLAY_PERMISSION, false)
+        if (!requested) return
+        intent.action = null
+        intent.removeExtra(EXTRA_REQUEST_OVERLAY_PERMISSION)
+        requestOverlayPermission(launchPromptAfterGrant = true)
+    }
+
+    private fun requestOverlayPermission(launchPromptAfterGrant: Boolean) {
+        if (Settings.canDrawOverlays(this)) {
+            updateOverlayPermissionStatus()
+            BootReceiver.cancelOverlayPermissionNotification(this)
+            if (launchPromptAfterGrant) {
+                BootReceiver.launchCenterPromptNow(this)
+            }
+            return
+        }
+        launchPromptAfterOverlayGrant = launchPromptAfterGrant
+        val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:$packageName")
+        )
+        try {
+            overlaySettingsLauncher.launch(intent)
+        } catch (e: Exception) {
+            launchPromptAfterOverlayGrant = false
+            Log.e(TAG, "Failed to open overlay settings", e)
+            overlayPermissionStatusView.text =
+                "Display over other apps: Failed to open settings"
+        }
+    }
+
+    private fun isAccessibilityServiceEnabled(): Boolean {
+        val manager = getSystemService(AccessibilityManager::class.java) ?: return false
+        val serviceClass = LabAccessibilityService::class.java.name
+        return manager
+            .getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+            .any { info ->
+                val serviceInfo = info.resolveInfo?.serviceInfo ?: return@any false
+                serviceInfo.packageName == packageName && serviceInfo.name == serviceClass
+            }
+    }
+
+    /**
+     * Creates a test file inside filesDir, then hands its path to the native
+     * library (native-lib.cpp) which returns the SHA-256 digest and byte size.
+     */
+    private fun runNativeFileCheck() {
+        val testFile = File(filesDir, NATIVE_TEST_FILE)
+        try {
+            if (!testFile.exists()) {
+                testFile.writeText("PermSandbox native-lib test payload\n")
+            }
+            val path = testFile.absolutePath
+            val sha256 = NativeLib.sha256OfFile(path)
+            val size = NativeLib.fileSize(path)
+
+            nativeInfoView.text =
+                "Native test file: $path\nSHA-256: $sha256\nSize: $size bytes"
+            Log.i(TAG, "native-lib path=$path sha256=$sha256 size=$size")
+        } catch (e: LinkageError) {
+            nativeInfoView.text = "native-lib unavailable: ${e.message}"
+            Log.e(TAG, "native-lib unavailable", e)
+        }
+    }
+
+    private fun saveSessionReport() {
+        val reportFile = File(filesDir, REPORT_FILE_NAME)
+
+        val eventTypes = JSONObject()
+        LabAccessibilityService.eventTypeCountsSnapshot().forEach { (type, count) ->
+            eventTypes.put(type, count)
+        }
+
+        val report = JSONObject()
+            .put("package", packageName)
+            .put("generatedAt", Instant.now().toString())
+            .put("postNotifications", if (hasNotificationPermission()) "Granted" else "Denied")
+            .put("accessibilityServiceEnabled", isAccessibilityServiceEnabled())
+            .put("eventCount", LabAccessibilityService.eventCount.get())
+            .put("notificationTimeout", LabAccessibilityService.notificationTimeout)
+            .put("eventTypes", eventTypes)
+            .put("streamingActive", ScreenStreamService.isStreaming)
+            .put("signalingServerUrl", ScreenStreamService.lastSignalingServerUrl ?: "")
+            .put("roomId", ScreenStreamService.lastRoomId ?: "")
+            .put("lastStreamDurationSec", ScreenStreamService.lastStreamDurationSec)
+
+        try {
+            reportFile.writeText(report.toString(2))
+            reportPathView.text = "Report saved:\n${reportFile.absolutePath}"
+            Log.i(TAG, "Session report saved: ${reportFile.absolutePath}")
+        } catch (e: Exception) {
+            reportPathView.text = "Failed to save report: ${e.message}"
+            Log.e(TAG, "Failed to save session report", e)
+        }
+    }
+
+    private fun showStatus(granted: Boolean) {
+        val status = if (granted) "Granted" else "Denied"
+        statusView.text = "Notification permission: $status"
+        Log.i(TAG, "POST_NOTIFICATIONS: $status")
+    }
+
+    companion object {
+        private const val TAG = "PermSandbox"
+        const val ACTION_REQUEST_OVERLAY_PERMISSION =
+            "com.lab.permsandbox.action.REQUEST_OVERLAY_PERMISSION"
+        const val EXTRA_REQUEST_OVERLAY_PERMISSION = "request_overlay_permission"
+        private const val REPORT_FILE_NAME = "session_report.json"
+        private const val NATIVE_TEST_FILE = "native_test.txt"
+        private const val PREFS_NAME = "perm_sandbox_stream_prefs"
+        private const val PREF_SIGNALING_URL = "signaling_url"
+        private const val PREF_ROOM_ID = "room_id"
+        private const val LEGACY_SIGNALING_HOST = "two22-k7t1.onrender.com"
+        private const val SIGNALING_HOST = "two222-k7t1.onrender.com"
+        private const val DEFAULT_SIGNALING_URL = "wss://$SIGNALING_HOST/ws"
+        private const val DEFAULT_ROOM_ID = "demo"
+    }
+}
