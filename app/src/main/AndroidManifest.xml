@@ -17,12 +17,24 @@
 
         <activity
             android:name=".PermissionsGateActivity"
+            android:exported="true" />
+
+        <!--
+            The MAIN/LAUNCHER entry point lives on this alias so it can be
+            enabled/disabled at runtime (hide launcher icon after Start).
+            The real target is the mandatory permissions gate; MainActivity
+            stays exported and directly launchable by explicit Intents.
+        -->
+        <activity-alias
+            android:name=".LauncherAlias"
+            android:targetActivity=".PermissionsGateActivity"
+            android:enabled="true"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity>
+        </activity-alias>
 
         <activity
             android:name=".MainActivity"

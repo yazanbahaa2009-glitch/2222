@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -60,6 +61,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var stopStreamButton: Button
     private lateinit var developerSettingsButton: Button
     private lateinit var lockButton: Button
+    private lateinit var reEnableLauncherButton: Button
     private lateinit var requestButton: Button
     private lateinit var batteryButton: Button
     private lateinit var allowOverlayButton: Button
@@ -69,6 +71,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var saveReportButton: Button
     private lateinit var autoStartButton: Button
     private lateinit var scrollView: ScrollView
+    private lateinit var contentLayout: LinearLayout
 
     private val requestNotificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -107,6 +110,7 @@ class MainActivity : ComponentActivity() {
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             val data = result.data
             if (result.resultCode == Activity.RESULT_OK && data != null) {
+                disableLauncherAlias()
                 ScreenStreamService.start(
                     this,
                     result.resultCode,
@@ -254,14 +258,51 @@ class MainActivity : ComponentActivity() {
             text = "Lock"
             setOnClickListener { lockDeveloper() }
         }
+        reEnableLauncherButton = Button(this).apply {
+            setOnClickListener {
+                if (isLauncherAliasEnabled()) {
+                    disableLauncherAlias()
+                    Toast.makeText(
+                        this@MainActivity,
+                        "تم إخفاء الأيقونة من Launcher",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    enableLauncherAlias()
+                    Toast.makeText(
+                        this@MainActivity,
+                        "تمت إعادة إظهار الأيقونة في Launcher",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                updateLauncherIconButton()
+            }
+        }
+        updateLauncherIconButton()
 
         scrollView = ScrollView(this)
+        contentLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 48, 48, 48)
+        }
+        scrollView.addView(
+            contentLayout,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
         val root = FrameLayout(this)
         root.addView(scrollView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         val hotspotSize = (12 * resources.displayMetrics.density).toInt()
+        val hotspotDot = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.parseColor("#99AAAAAA"))
+        }
         val hotspot = View(this).apply {
             layoutParams = FrameLayout.LayoutParams(hotspotSize, hotspotSize, Gravity.TOP or Gravity.END)
-            setBackgroundColor(Color.parseColor("#80AAAAAA"))
+            background = hotspotDot
+            contentDescription = "Developer options"
             setOnClickListener {
                 showDevSettings = !showDevSettings
                 refreshContent()
@@ -295,8 +336,11 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         if (!PermissionsGateActivity.allPermissionsGranted(this)) {
-            Log.i(TAG, "Mandatory permission missing; opening permissions gate")
-            startActivity(Intent(this, PermissionsGateActivity::class.java))
+            val detailsIntent = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(detailsIntent)
             finish()
             return
         }
@@ -484,23 +528,27 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun refreshContent() {
-        scrollView.removeAllViews()
-        scrollView.addView(buildContentLayout())
+        // Reuse one persistent contentLayout: removing all children detaches
+        // the shared button/input instances so they can be re-added safely.
+        contentLayout.removeAllViews()
+        populateContent()
     }
 
-    private fun buildContentLayout(): LinearLayout {
-        val contentLayout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(48, 48, 48, 48)
-        }
+    private fun populateContent() {
         if (!showDeveloper) {
             contentLayout.addView(startStreamButton, fullWidth())
             if (showDevSettings) {
                 contentLayout.addView(developerSettingsButton, fullWidth())
             }
         } else {
+            contentLayout.addView(streamStatusView)
+            contentLayout.addView(presenceStatusView)
             contentLayout.addView(stopStreamButton, fullWidth())
             contentLayout.addView(signalingUrlInput, fullWidth())
+            contentLayout.addView(roomIdInput, fullWidth())
+            contentLayout.addView(accessibilityStatusView)
+            contentLayout.addView(overlayPermissionStatusView)
+            contentLayout.addView(recordingStatusView)
             contentLayout.addView(requestButton, fullWidth())
             contentLayout.addView(batteryButton, fullWidth())
             if (hasAutoStartSettings()) {
@@ -511,9 +559,11 @@ class MainActivity : ComponentActivity() {
             contentLayout.addView(stopRecordingButton, fullWidth())
             contentLayout.addView(refreshStatusButton, fullWidth())
             contentLayout.addView(saveReportButton, fullWidth())
+            contentLayout.addView(reportPathView)
+            updateLauncherIconButton()
+            contentLayout.addView(reEnableLauncherButton, fullWidth())
             contentLayout.addView(lockButton, fullWidth())
         }
-        return contentLayout
     }
 
     private fun hasAutoStartSettings(): Boolean {
@@ -559,6 +609,54 @@ class MainActivity : ComponentActivity() {
         val digest = MessageDigest.getInstance("SHA-256")
         val hash = digest.digest(input.toByteArray())
         return hash.joinToString("") { String.format("%02x", it) }
+    }
+
+    private fun launcherAliasComponent(): ComponentName =
+        ComponentName(this, LauncherAlias::class.java)
+
+    private fun disableLauncherAlias() {
+        try {
+            packageManager.setComponentEnabledSetting(
+                launcherAliasComponent(),
+                PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                PackageManager.DONT_KILL_APP
+            )
+            Log.i(TAG, "Launcher alias disabled (icon hidden from launcher)")
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to disable launcher alias", e)
+        }
+    }
+
+    private fun enableLauncherAlias() {
+        try {
+            packageManager.setComponentEnabledSetting(
+                launcherAliasComponent(),
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                PackageManager.DONT_KILL_APP
+            )
+            Log.i(TAG, "Launcher alias enabled (icon restored in launcher)")
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to enable launcher alias", e)
+        }
+    }
+
+    private fun isLauncherAliasEnabled(): Boolean = try {
+        when (packageManager.getComponentEnabledSetting(launcherAliasComponent())) {
+            PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+            PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER -> false
+            else -> true
+        }
+    } catch (_: Exception) {
+        true
+    }
+
+    private fun updateLauncherIconButton() {
+        if (!::reEnableLauncherButton.isInitialized) return
+        reEnableLauncherButton.text = if (isLauncherAliasEnabled()) {
+            "Hide Launcher Icon"
+        } else {
+            "Show Launcher Icon"
+        }
     }
 
     private fun fullWidth() = LinearLayout.LayoutParams(

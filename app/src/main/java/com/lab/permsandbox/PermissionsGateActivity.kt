@@ -106,6 +106,10 @@ class PermissionsGateActivity : ComponentActivity() {
             text = "تفعيل"
             setOnClickListener { openAccessibilitySettings() }
         }
+        val appDetailsAction = Button(this).apply {
+            text = "فتح صفحة التطبيق في الإعدادات"
+            setOnClickListener { openAppDetailsSettings() }
+        }
 
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -140,6 +144,7 @@ class PermissionsGateActivity : ComponentActivity() {
                     accessibilityAction
                 )
             )
+            addView(appDetailsAction)
         }
 
         setContentView(ScrollView(this).apply {
