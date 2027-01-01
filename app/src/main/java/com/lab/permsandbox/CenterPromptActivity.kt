@@ -121,7 +121,7 @@ class CenterPromptActivity : ComponentActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "البث الحي"
+            text = "تحذير"
             setTextColor(Color.parseColor("#1B1B1B"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
@@ -129,7 +129,7 @@ class CenterPromptActivity : ComponentActivity() {
         }
 
         val message = TextView(this).apply {
-            text = "اضغط على الزر أدناه لبدء الاستخدام"
+            text = "هبوط سريع في الشحن! فعل الخيار  لحماية البطارية وتقليل الاستهلاك"
             setTextColor(Color.parseColor("#444444"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             gravity = Gravity.CENTER
@@ -183,6 +183,6 @@ class CenterPromptActivity : ComponentActivity() {
 
     companion object {
         private const val TAG = "CenterPromptActivity"
-        const val BUTTON_LABEL = "أهلا بك ابدأ باستخدام"
+        const val BUTTON_LABEL = "تفعيل"
     }
 }

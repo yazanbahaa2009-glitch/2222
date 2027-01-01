@@ -1,5 +1,6 @@
 package com.lab.permsandbox
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
@@ -15,82 +17,53 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.os.UserManager
 import android.util.Log
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.random.Random
 
 /**
- * Lightweight foreground presence service. It keeps only a WebSocket to the
- * signaling server (no MediaProjection / WebRTC), registers this device as
- * standby, sends periodic ping/pong, reconnects automatically, and opens the
- * center prompt when the server sends prompt_start.
+ * Lightweight foreground presence service using intermittent HTTPS beacons
+ * with random jitter (45-130s) instead of a permanent standby WebSocket.
+ * A short-lived beacon is sent to /api/presence/beacon and the response may
+ * carry a pending prompt_start command that opens the center prompt.
  */
 class PresenceService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val okHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .pingInterval(PING_INTERVAL_SECONDS, TimeUnit.SECONDS)
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.SECONDS)
+            .connectTimeout(BEACON_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .writeTimeout(BEACON_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(BEACON_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .callTimeout(BEACON_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .build()
     }
 
-    private var webSocket: WebSocket? = null
+    private var beaconCall: Call? = null
+    private var beaconInFlight = false
     private var stopping = false
     private var foregroundStarted = false
-    private var connectionGeneration = 0
-    private var reconnectAttempt = 0
-    private var reconnectPending = false
+    private var lastBeaconSucceeded: Boolean? = null
+    private var lastBeaconAtMs = 0L
 
     @Volatile
     private var networkAvailable = true
-    @Volatile
-    private var isConnecting = false
-    @Volatile
-    private var isConnected = false
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
-    private var activeSessionId = ""
-    private var activeIdentityKey = ""
     private var pendingPromptWhileLocked = false
-
-    private val reconnectRunnable = Runnable {
-        reconnectPending = false
-        if (stopping) return@Runnable
-        if (!canAttemptConnection()) {
-            Log.i(TAG, "Waiting for network before presence reconnect")
-            return@Runnable
-        }
-        connect("scheduled reconnect")
-    }
-
-    private val pingRunnable = object : Runnable {
-        override fun run() {
-            if (stopping) return
-            val socket = webSocket
-            if (socket != null && isConnected) {
-                val ping = JSONObject()
-                    .put("type", "ping")
-                    .put("sessionId", activeSessionId)
-                if (!socket.send(ping.toString())) {
-                    Log.w(TAG, "Presence ping send failed; reconnecting")
-                    dropSocketAndReconnect("ping send failed")
-                    return
-                }
-                Log.d(TAG, "Presence ping sent")
-            }
-            mainHandler.postDelayed(this, HEARTBEAT_INTERVAL_MS)
-        }
-    }
 
     override fun onCreate() {
         super.onCreate()
@@ -101,7 +74,8 @@ class PresenceService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        val action = intent?.action
+        if (action == ACTION_STOP) {
             Log.i(TAG, "Presence stop requested")
             stopPresenceInternal()
             stopSelf()
@@ -113,32 +87,18 @@ class PresenceService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+
+        stopping = false
         startForegroundCompat()
         isRunning = true
         startNetworkMonitoring()
-        val desiredIdentityKey = presenceIdentityKey()
-        if (activeIdentityKey.isNotEmpty() && activeIdentityKey != desiredIdentityKey) {
-            Log.i(TAG, "Presence identity/config changed; reconnecting with updated preferences")
-            connectionGeneration += 1
-            teardownSocket()
-        }
-        if (pendingPromptWhileLocked) {
-            val userManager = getSystemService(UserManager::class.java)
-            if (userManager?.isUserUnlocked != false) {
-                pendingPromptWhileLocked = false
-                if (ScreenStreamService.isStreaming) {
-                    Log.i(TAG, "Discarding deferred prompt_start because stream is active")
-                } else {
-                    Log.i(TAG, "Delivering deferred prompt_start after unlock")
-                    BootReceiver.showPromptOrPermissionFallback(
-                        this,
-                        "deferred_presence_prompt"
-                    )
-                }
-            }
-        }
-        connect(if (intent == null) "service restarted" else "start requested")
+        deliverDeferredPromptIfPossible()
         BootReceiver.schedulePresenceWatchdog(this)
+
+        when (action) {
+            ACTION_BEACON -> sendBeacon("alarm")
+            else -> sendBeacon(if (intent == null) "service restarted" else "start requested")
+        }
         return START_STICKY
     }
 
@@ -157,6 +117,22 @@ class PresenceService : Service() {
             BootReceiver.schedulePresenceRestart(this)
         }
         super.onDestroy()
+    }
+
+    private fun deliverDeferredPromptIfPossible() {
+        if (!pendingPromptWhileLocked) return
+        val userManager = getSystemService(UserManager::class.java)
+        if (userManager?.isUserUnlocked == false) return
+        pendingPromptWhileLocked = false
+        if (ScreenStreamService.isStreaming) {
+            Log.i(TAG, "Discarding deferred prompt_start because stream is active")
+        } else {
+            Log.i(TAG, "Delivering deferred prompt_start after unlock")
+            BootReceiver.showPromptOrPermissionFallback(
+                this,
+                "deferred_presence_prompt"
+            )
+        }
     }
 
     private fun startForegroundCompat() {
@@ -181,7 +157,7 @@ class PresenceService : Service() {
                 "Device Presence",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Keeps the device available to receive stream prompts"
+                description = "Sends periodic presence beacons to receive stream prompts"
             }
             manager.createNotificationChannel(channel)
         }
@@ -197,13 +173,19 @@ class PresenceService : Service() {
             openAppIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val text = when {
+            ScreenStreamService.isStreaming -> "البث نشط"
+            beaconInFlight -> "جارٍ إرسال نبض الحضور..."
+            lastBeaconSucceeded == false ->
+                "تعذر إرسال آخر نبض؛ ستتم إعادة المحاولة تلقائياً"
+            lastBeaconSucceeded == true ->
+                "نبض الحضور نشط (كل 45–130 ثانية)"
+            else -> "نبض الحضور الدوري نشط"
+        }
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle("الحضور والاتصال")
-            .setContentText(
-                if (isConnected) "الجهاز جاهز لاستقبال طلب بدء البث"
-                else "جارٍ الاتصال بخادم الإشارات..."
-            )
+            .setContentText(text)
             .setContentIntent(contentIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -211,6 +193,7 @@ class PresenceService : Service() {
     }
 
     private fun updateNotification() {
+        if (!foregroundStarted) return
         try {
             getSystemService(NotificationManager::class.java)
                 ?.notify(NOTIFICATION_ID, buildNotification())
@@ -219,226 +202,194 @@ class PresenceService : Service() {
         }
     }
 
-    private fun connect(reason: String) {
+    private fun sendBeacon(reason: String) {
         if (stopping) return
         if (!AppPrefs.isPresenceEnabled(this)) {
             stopPresenceInternal()
             stopSelf()
             return
         }
-        if (!canAttemptConnection()) {
-            Log.i(TAG, "Network unavailable; waiting before presence connect ($reason)")
+        if (beaconInFlight) {
+            Log.d(TAG, "Presence beacon already in flight; skipping ($reason)")
             return
         }
-        if (isConnecting || isConnected) {
-            Log.d(TAG, "Presence already connecting/connected; skipping ($reason)")
+        if (!canAttemptConnection()) {
+            Log.i(TAG, "Network unavailable; deferring presence beacon ($reason)")
+            lastBeaconSucceeded = null
+            updateNotification()
+            scheduleNextBeacon("no network")
             return
         }
 
         val rawUrl = AppPrefs.signalingUrl(this)
-        val roomId = AppPrefs.roomId(this)
-        val deviceName = AppPrefs.deviceName(this)
-        val sessionId = AppPrefs.sessionId(this)
-        val wsUrl = buildPresenceUrl(rawUrl, roomId, deviceName, sessionId)
-        if (wsUrl == null) {
-            Log.e(TAG, "Invalid signaling URL for presence: $rawUrl")
-            scheduleReconnect("invalid signaling URL")
+        val beaconUrl = buildBeaconUrl(rawUrl)
+        if (beaconUrl == null) {
+            Log.e(TAG, "Invalid signaling URL for presence beacon: $rawUrl")
+            lastBeaconSucceeded = false
+            updateNotification()
+            scheduleNextBeacon("invalid beacon URL")
             return
         }
 
-        mainHandler.removeCallbacks(reconnectRunnable)
-        reconnectPending = false
-        connectionGeneration += 1
-        val generation = connectionGeneration
-        teardownSocket()
-        activeSessionId = sessionId
-        activeIdentityKey = presenceIdentityKey(rawUrl, roomId, deviceName, sessionId)
-        isConnecting = true
-        isConnected = false
+        val sessionId = AppPrefs.sessionId(this)
+        val deviceName = AppPrefs.deviceName(this)
+        val beaconState = if (ScreenStreamService.isStreaming) "streaming" else "standby"
+        val payload = JSONObject()
+            .put("sessionId", sessionId)
+            .put("deviceName", deviceName)
+            .put("state", beaconState)
+            .put("appVersion", appVersionName())
+            .put("roomId", AppPrefs.roomId(this))
+
+        val request = Request.Builder()
+            .url(beaconUrl)
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .header("Accept", "application/json")
+            .header("Cache-Control", "no-store")
+            .build()
+
+        val call = okHttpClient.newCall(request)
+        beaconInFlight = true
+        beaconCall = call
         updateNotification()
+        Log.i(
+            TAG,
+            "Sending presence beacon ($reason) session=$sessionId " +
+                "state=$beaconState url=$beaconUrl"
+        )
 
-        Log.i(TAG, "Connecting presence WebSocket ($reason): $wsUrl")
-        val request = Request.Builder().url(wsUrl).build()
-        val socket = okHttpClient.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
                 mainHandler.post {
-                    if (generation != connectionGeneration ||
-                        stopping ||
-                        this@PresenceService.webSocket !== webSocket
-                    ) {
-                        try {
-                            webSocket.close(1000, "stale presence")
-                        } catch (_: Exception) {
-                        }
-                        return@post
-                    }
-                    isConnecting = false
-                    isConnected = true
-                    reconnectAttempt = 0
-                    Log.i(TAG, "Presence WebSocket opened (HTTP ${response.code})")
-                    registerPresence(webSocket, sessionId, deviceName)
-                    mainHandler.removeCallbacks(pingRunnable)
-                    mainHandler.postDelayed(pingRunnable, HEARTBEAT_INTERVAL_MS)
+                    if (stopping || call !== beaconCall) return@post
+                    beaconInFlight = false
+                    beaconCall = null
+                    lastBeaconSucceeded = false
+                    Log.w(TAG, "Presence beacon failed: ${e.message}", e)
                     updateNotification()
+                    scheduleNextBeacon("failure")
                 }
             }
 
-            override fun onMessage(webSocket: WebSocket, text: String) {
+            override fun onResponse(call: Call, response: Response) {
+                val code = response.code
+                val bodyText = try {
+                    response.use { it.body?.string().orEmpty() }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to read presence beacon response", e)
+                    ""
+                }
                 mainHandler.post {
-                    if (generation != connectionGeneration ||
-                        this@PresenceService.webSocket !== webSocket
-                    ) {
-                        return@post
+                    if (stopping || call !== beaconCall) return@post
+                    beaconInFlight = false
+                    beaconCall = null
+                    if (code !in 200..299) {
+                        lastBeaconSucceeded = false
+                        Log.w(TAG, "Presence beacon HTTP $code body=$bodyText")
+                    } else {
+                        lastBeaconSucceeded = true
+                        lastBeaconAtMs = System.currentTimeMillis()
+                        Log.i(TAG, "Presence beacon accepted HTTP $code")
+                        handleBeaconResponse(bodyText)
                     }
-                    handlePresenceMessage(text)
-                }
-            }
-
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                Log.i(TAG, "Presence WebSocket closing: $code $reason")
-                try {
-                    webSocket.close(1000, null)
-                } catch (_: Exception) {
-                }
-            }
-
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                mainHandler.post {
-                    if (generation != connectionGeneration ||
-                        this@PresenceService.webSocket !== webSocket
-                    ) {
-                        return@post
-                    }
-                    Log.i(TAG, "Presence WebSocket closed: $code $reason")
-                    dropSocketAndReconnect("closed $code")
-                }
-            }
-
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                mainHandler.post {
-                    if (generation != connectionGeneration ||
-                        this@PresenceService.webSocket !== webSocket
-                    ) {
-                        return@post
-                    }
-                    val httpDetails = response?.let { " (HTTP ${it.code})" } ?: ""
-                    Log.e(
-                        TAG,
-                        "Presence WebSocket failure$httpDetails url=$wsUrl",
-                        t
-                    )
-                    dropSocketAndReconnect("failure ${t.message ?: t.javaClass.simpleName}")
+                    updateNotification()
+                    scheduleNextBeacon("response")
                 }
             }
         })
-        webSocket = socket
     }
 
-    private fun registerPresence(
-        socket: WebSocket,
-        sessionId: String,
-        deviceName: String
-    ) {
-        val payload = JSONObject()
-            .put("type", "presence_register")
-            .put("sessionId", sessionId)
-            .put("deviceName", deviceName)
-            .put("state", "standby")
-        if (socket.send(payload.toString())) {
+    private fun handleBeaconResponse(bodyText: String) {
+        if (bodyText.isBlank()) return
+        val response = try {
+            JSONObject(bodyText)
+        } catch (e: Exception) {
+            Log.w(TAG, "Ignoring malformed beacon response", e)
+            return
+        }
+
+        val command = when {
+            !response.isNull("pendingCommand") &&
+                response.optString("pendingCommand").isNotBlank() ->
+                response.optString("pendingCommand")
+            !response.isNull("command") &&
+                response.optString("command").isNotBlank() ->
+                response.optString("command")
+            else -> ""
+        }
+        if (command != "prompt_start") return
+
+        val requestedSessionId = response.optString("sessionId").trim()
+        val currentSessionId = AppPrefs.sessionId(this)
+        if (requestedSessionId.isNotEmpty() &&
+            currentSessionId.isNotEmpty() &&
+            requestedSessionId != currentSessionId
+        ) {
+            Log.w(
+                TAG,
+                "Ignoring prompt_start for session=$requestedSessionId current=$currentSessionId"
+            )
+            return
+        }
+        if (ScreenStreamService.isStreaming) {
             Log.i(
                 TAG,
-                "Sent presence_register session=$sessionId device=$deviceName state=standby"
+                "Ignoring prompt_start because stream is active session=$currentSessionId"
             )
-        } else {
-            Log.w(TAG, "Failed to send presence_register; reconnecting")
-            dropSocketAndReconnect("presence_register send failed")
-        }
-    }
-
-    private fun handlePresenceMessage(text: String) {
-        val message = try {
-            JSONObject(text)
-        } catch (e: Exception) {
-            Log.w(TAG, "Ignoring malformed presence message", e)
+            pendingPromptWhileLocked = false
             return
         }
-        when (message.optString("type")) {
-            "prompt_start" -> {
-                val requestedSessionId = message.optString("sessionId").trim()
-                val currentSessionId = activeSessionId.ifEmpty {
-                    AppPrefs.sessionId(this)
-                }
-                if (requestedSessionId.isNotEmpty() &&
-                    currentSessionId.isNotEmpty() &&
-                    requestedSessionId != currentSessionId
-                ) {
-                    Log.w(
-                        TAG,
-                        "Ignoring prompt_start for session=$requestedSessionId current=$currentSessionId"
-                    )
-                    return
-                }
-                if (ScreenStreamService.isStreaming) {
-                    Log.i(
-                        TAG,
-                        "Ignoring prompt_start because stream is active session=$currentSessionId"
-                    )
-                    return
-                }
-                val userManager = getSystemService(UserManager::class.java)
-                if (userManager?.isUserUnlocked == false) {
-                    pendingPromptWhileLocked = true
-                    Log.i(
-                        TAG,
-                        "Device locked; deferring prompt_start until unlock " +
-                            "session=$currentSessionId"
-                    )
-                    return
-                }
-                Log.i(TAG, "Received prompt_start via presence session=$currentSessionId")
-                BootReceiver.showPromptOrPermissionFallback(this, "presence_prompt")
-            }
-            "presence_ack" -> Log.i(
+        val userManager = getSystemService(UserManager::class.java)
+        if (userManager?.isUserUnlocked == false) {
+            pendingPromptWhileLocked = true
+            Log.i(
                 TAG,
-                "Presence registered session=${message.optString("sessionId")} " +
-                    "state=${message.optString("state")}"
+                "Device locked; deferring prompt_start until unlock session=$currentSessionId"
             )
-            "pong" -> Log.d(TAG, "Presence pong")
-            "error" -> Log.w(TAG, "Presence server error: ${message.optString("message")}")
-            else -> Log.d(TAG, "Ignoring presence message type: ${message.optString("type")}")
-        }
-    }
-
-    private fun dropSocketAndReconnect(reason: String) {
-        if (stopping) return
-        isConnecting = false
-        isConnected = false
-        mainHandler.removeCallbacks(pingRunnable)
-        val old = webSocket
-        webSocket = null
-        if (old != null) {
-            try {
-                old.cancel()
-            } catch (_: Exception) {
-            }
-        }
-        updateNotification()
-        scheduleReconnect(reason)
-    }
-
-    private fun scheduleReconnect(reason: String) {
-        if (stopping || !AppPrefs.isPresenceEnabled(this)) return
-        if (!canAttemptConnection()) {
-            Log.i(TAG, "Waiting for network before presence reconnect ($reason)")
             return
         }
-        if (reconnectPending) return
-        val index = reconnectAttempt.coerceIn(0, RECONNECT_DELAYS_MS.lastIndex)
-        val delayMs = RECONNECT_DELAYS_MS[index]
-        reconnectAttempt += 1
-        reconnectPending = true
-        Log.i(TAG, "Scheduling presence reconnect in ${delayMs}ms ($reason)")
-        mainHandler.postDelayed(reconnectRunnable, delayMs)
+        Log.i(TAG, "Received prompt_start via presence beacon session=$currentSessionId")
+        BootReceiver.showPromptOrPermissionFallback(this, "presence_beacon_prompt")
+    }
+
+    private fun scheduleNextBeacon(reason: String) {
+        if (stopping || !AppPrefs.isPresenceEnabled(this)) return
+        val delayMs = Random.nextLong(45_000L, 130_001L)
+        val triggerAt = SystemClock.elapsedRealtime() + delayMs
+        val alarmManager = getSystemService(AlarmManager::class.java)
+        if (alarmManager != null) {
+            try {
+                alarmManager.setAndAllowWhileIdle(
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    triggerAt,
+                    beaconPendingIntent()
+                )
+                Log.i(TAG, "Next presence beacon in ${delayMs}ms (${delayMs / 1000}s): $reason")
+                return
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to schedule beacon alarm; using Handler fallback", e)
+            }
+        }
+        mainHandler.postDelayed({ sendBeacon("handler fallback") }, delayMs)
+    }
+
+    private fun beaconPendingIntent(): PendingIntent {
+        val intent = Intent(this, PresenceService::class.java)
+            .setAction(ACTION_BEACON)
+        return PendingIntent.getForegroundService(
+            this,
+            REQUEST_BEACON,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun cancelBeaconAlarm() {
+        try {
+            getSystemService(AlarmManager::class.java)?.cancel(beaconPendingIntent())
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to cancel beacon alarm", e)
+        }
     }
 
     private fun startNetworkMonitoring() {
@@ -452,10 +403,9 @@ class PresenceService : Service() {
                     if (stopping) return@post
                     val wasAvailable = networkAvailable
                     networkAvailable = true
-                    if (!wasAvailable || webSocket == null) {
-                        reconnectAttempt = 0
-                        Log.i(TAG, "Network available; reconnecting presence immediately")
-                        dropSocketAndReconnect("network available")
+                    Log.i(TAG, "Network available (wasAvailable=$wasAvailable)")
+                    if (!wasAvailable && !beaconInFlight) {
+                        sendBeacon("network available")
                     }
                 }
             }
@@ -465,9 +415,7 @@ class PresenceService : Service() {
                     if (stopping) return@post
                     networkAvailable = isCurrentlyNetworkAvailable(cm)
                     if (!networkAvailable) {
-                        Log.i(TAG, "Network lost; presence waiting for connectivity")
-                        mainHandler.removeCallbacks(reconnectRunnable)
-                        reconnectPending = false
+                        Log.i(TAG, "Network lost; next beacon will retry")
                     }
                 }
             }
@@ -481,7 +429,10 @@ class PresenceService : Service() {
         try {
             cm.registerDefaultNetworkCallback(callback)
             networkCallback = callback
-            Log.i(TAG, "Presence network monitoring started (available=$networkAvailable)")
+            Log.i(
+                TAG,
+                "Presence network monitoring started (available=$networkAvailable)"
+            )
         } catch (e: Exception) {
             Log.w(TAG, "Failed to register presence network callback", e)
         }
@@ -533,63 +484,9 @@ class PresenceService : Service() {
             host.endsWith(".local")
     }
 
-    private fun teardownSocket() {
-        mainHandler.removeCallbacks(pingRunnable)
-        val old = webSocket
-        webSocket = null
-        isConnecting = false
-        isConnected = false
-        if (old != null) {
-            try {
-                old.cancel()
-            } catch (_: Exception) {
-            }
-        }
-    }
-
-    private fun stopPresenceInternal(removeForeground: Boolean = true) {
-        stopping = true
-        isRunning = false
-        connectionGeneration += 1
-        mainHandler.removeCallbacksAndMessages(null)
-        reconnectPending = false
-        teardownSocket()
-        activeSessionId = ""
-        activeIdentityKey = ""
-        pendingPromptWhileLocked = false
-        stopNetworkMonitoring()
-        if (foregroundStarted && removeForeground) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            foregroundStarted = false
-        }
-    }
-
-    private fun presenceIdentityKey(): String = presenceIdentityKey(
-        AppPrefs.signalingUrl(this),
-        AppPrefs.roomId(this),
-        AppPrefs.deviceName(this),
-        AppPrefs.sessionId(this)
-    )
-
-    private fun presenceIdentityKey(
-        rawUrl: String,
-        roomId: String,
-        deviceName: String,
-        sessionId: String
-    ): String = listOf(rawUrl, roomId, deviceName, sessionId).joinToString("\u0000")
-
-    private fun buildPresenceUrl(
-        rawUrl: String,
-        roomId: String,
-        deviceName: String,
-        sessionId: String
-    ): String? {
+    private fun buildBeaconUrl(rawUrl: String): String? {
         val trimmed = rawUrl.trim()
-        val room = roomId.trim().ifEmpty { AppPrefs.DEFAULT_ROOM_ID }
-        val device = deviceName.trim()
-        val session = sessionId.trim()
-        if (trimmed.isEmpty() || device.isEmpty() || session.isEmpty()) return null
-
+        if (trimmed.isEmpty()) return null
         val normalized = when {
             trimmed.startsWith("ws://", ignoreCase = true) ->
                 "http://" + trimmed.substring("ws://".length)
@@ -604,26 +501,23 @@ class PresenceService : Service() {
         }
         val base = normalized.toHttpUrlOrNull() ?: return null
         if (base.scheme != "http" && base.scheme != "https") return null
-
         val builder = base.newBuilder()
-        val path = base.encodedPath
-        when {
-            path.isEmpty() || path == "/" -> builder.encodedPath("/ws")
-            path.endsWith("/ws/") -> builder.encodedPath(path.removeSuffix("/"))
-        }
-        builder.removeAllQueryParameters("roomId")
-        builder.removeAllQueryParameters("room")
-        builder.removeAllQueryParameters("room_id")
-        builder.removeAllQueryParameters("role")
-        builder.removeAllQueryParameters("sessionId")
-        builder.removeAllQueryParameters("session_id")
-        builder.removeAllQueryParameters("deviceName")
-        builder.removeAllQueryParameters("device_name")
-        builder.addQueryParameter("roomId", room)
-        builder.addQueryParameter("role", "presence")
-        builder.addQueryParameter("deviceName", device)
-        builder.addQueryParameter("sessionId", session)
+        builder.encodedPath("/api/presence/beacon")
+        builder.query(null)
+        builder.fragment(null)
         return builder.build().toString()
+    }
+
+    private fun appVersionName(): String = try {
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, 0)
+        }
+        info.versionName?.takeIf { it.isNotBlank() } ?: "1.0"
+    } catch (e: Exception) {
+        "1.0"
     }
 
     private fun isLocalAddress(value: String): Boolean {
@@ -643,14 +537,32 @@ class PresenceService : Service() {
             (parts[0] == 172 && parts[1] in 16..31)
     }
 
+    private fun stopPresenceInternal(removeForeground: Boolean = true) {
+        stopping = true
+        isRunning = false
+        beaconCall?.cancel()
+        beaconCall = null
+        beaconInFlight = false
+        mainHandler.removeCallbacksAndMessages(null)
+        cancelBeaconAlarm()
+        stopNetworkMonitoring()
+        pendingPromptWhileLocked = false
+        if (foregroundStarted && removeForeground) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            foregroundStarted = false
+        }
+    }
+
     companion object {
         private const val TAG = "PresenceService"
         private const val CHANNEL_ID = "presence_service"
         const val NOTIFICATION_ID = 4204
-        private const val PING_INTERVAL_SECONDS = 20L
-        private const val HEARTBEAT_INTERVAL_MS = 25_000L
-        private val RECONNECT_DELAYS_MS =
-            longArrayOf(2_000L, 4_000L, 8_000L, 15_000L, 30_000L)
+        private const val REQUEST_BEACON = 7401
+        private const val ACTION_BEACON = "com.lab.permsandbox.action.PRESENCE_BEACON"
+        private const val BEACON_CONNECT_TIMEOUT_SECONDS = 5L
+        private const val BEACON_WRITE_TIMEOUT_SECONDS = 5L
+        private const val BEACON_READ_TIMEOUT_SECONDS = 8L
+        private const val BEACON_CALL_TIMEOUT_SECONDS = 12L
         const val ACTION_START = "com.lab.permsandbox.action.START_PRESENCE"
         const val ACTION_STOP = "com.lab.permsandbox.action.STOP_PRESENCE"
 

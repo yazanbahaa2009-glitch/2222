@@ -137,6 +137,18 @@
       background: #17311f;
       border-color: #2e6b42;
     }
+    .session-card .device-state.offline {
+      color: #9aa4ae;
+      background: #262c33;
+      border-color: #47515c;
+    }
+    .session-card .device-beacon {
+      color: #8fb4d6;
+      font-size: 0.72rem;
+    }
+    .session-card.offline {
+      opacity: 0.7;
+    }
     .session-select-btn:disabled {
       cursor: default;
     }
@@ -164,6 +176,12 @@
       padding: 4px 10px;
       font-size: 0.8rem;
     }
+    .sessions-note {
+      color: #9bb0c3;
+      font-size: 0.78rem;
+      line-height: 1.5;
+      margin-bottom: 10px;
+    }
     video {
       width: 100%;
       max-height: 80vh;
@@ -183,6 +201,9 @@
     <div class="sessions-header">
       <h2>الأجهزة المتصلة</h2>
       <button type="button" id="refreshSessionsBtn">تحديث</button>
+    </div>
+    <div class="sessions-note">
+      الحضور يعتمد على نبض دوري عشوائي (45–130 ثانية)؛ قد يستغرق تنفيذ «طلب بدء البث» حتى دورة النبض التالية.
     </div>
     <div id="sessionsList" class="sessions-list">
       <div class="empty">جارٍ تحميل الجلسات...</div>
@@ -546,6 +567,14 @@
         }
         card.dataset.sessionId = session.sessionId || "";
 
+        const isOffline = session.online === false || session.state === "offline";
+        const sessionState = isOffline
+          ? "offline"
+          : session.state === "streaming"
+            ? "streaming"
+            : "standby";
+        if (isOffline) card.classList.add("offline");
+
         const selectBtn = document.createElement("button");
         selectBtn.type = "button";
         selectBtn.className = "session-select-btn";
@@ -561,12 +590,31 @@
         selectBtn.appendChild(nameEl);
         selectBtn.appendChild(roomEl);
 
-        const sessionState = session.state === "streaming" ? "streaming" : "standby";
         const stateEl = document.createElement("span");
         stateEl.className = `device-state ${sessionState}`;
-        stateEl.textContent = sessionState === "streaming" ? "يبث الآن" : "بانتظار الطلب";
+        stateEl.textContent = sessionState === "streaming"
+          ? "يبث الآن"
+          : sessionState === "offline"
+            ? "غير متصل (offline)"
+            : "متصل - standby";
         selectBtn.appendChild(stateEl);
         selectBtn.disabled = sessionState !== "streaming";
+
+        if (session.lastSeen) {
+          const beaconEl = document.createElement("span");
+          beaconEl.className = "device-beacon";
+          const lastSeenDate = new Date(session.lastSeen);
+          if (Number.isNaN(lastSeenDate.getTime())) {
+            beaconEl.textContent = "آخر نبض: " + session.lastSeen;
+          } else {
+            const elapsedSec = Math.max(
+              0,
+              Math.floor((Date.now() - lastSeenDate.getTime()) / 1000)
+            );
+            beaconEl.textContent = `آخر نبض منذ ${elapsedSec} ثانية`;
+          }
+          selectBtn.appendChild(beaconEl);
+        }
 
         if (session.connectedAt) {
           const timeEl = document.createElement("span");
@@ -594,6 +642,8 @@
           promptBtn.type = "button";
           promptBtn.className = "prompt-start-btn";
           promptBtn.textContent = "طلب بدء البث";
+          promptBtn.title =
+            "قد يستغرق التنفيذ حتى دورة النبض التالية للجهاز (45–130 ثانية)";
           if (promptState && promptState.state === "pending") {
             promptBtn.disabled = true;
           }
@@ -601,6 +651,11 @@
             requestPromptStart(session);
           });
           card.appendChild(promptBtn);
+
+          const hintEl = document.createElement("span");
+          hintEl.className = "device-time";
+          hintEl.textContent = "التنفيذ عند النبضة التالية (45–130 ثانية)";
+          card.appendChild(hintEl);
         }
 
         if (promptState) {
@@ -632,10 +687,18 @@
         if (!response.ok) {
           throw new Error(`HTTP ${response.status}`);
         }
-        promptStatusBySession.set(sessionId, {
-          state: "sent",
-          text: "تم الإرسال"
-        });
+        const data = await response.json().catch(() => ({}));
+        if (data.delivery === "beacon" || data.queued === true) {
+          promptStatusBySession.set(sessionId, {
+            state: "pending",
+            text: "بانتظار النبضة التالية (45–130 ثانية)"
+          });
+        } else {
+          promptStatusBySession.set(sessionId, {
+            state: "sent",
+            text: "تم الإرسال"
+          });
+        }
       } catch (error) {
         console.warn("Prompt start failed", error);
         promptStatusBySession.set(sessionId, {
@@ -658,6 +721,16 @@
           : Array.isArray(data.sessions)
             ? data.sessions
             : [];
+        for (const session of sessionsCache) {
+          const promptState = promptStatusBySession.get(session.sessionId);
+          if (
+            promptState &&
+            promptState.state === "pending" &&
+            session.state === "streaming"
+          ) {
+            promptStatusBySession.delete(session.sessionId);
+          }
+        }
         renderSessions();
       } catch (error) {
         console.warn("Failed to load sessions", error);
