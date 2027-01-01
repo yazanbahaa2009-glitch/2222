@@ -257,15 +257,13 @@ async def stop_stream(request: web.Request) -> web.Response:
         )
         pending_commands[session_id] = pending
 
-        # Find active WebSocket(s) to notify
-        notify_ws: web.WebSocketResponse | None = None
+        # Immediately send stop_stream message to active WebSocket(s)
+        stop_payload = json.dumps({"type": "stop_stream", "sessionId": session_id})
+        delivered = False
         if sender_live:
-            notify_ws = sender.ws
-        elif presence_live:
-            notify_ws = presence.ws
-
-        # If there's an active WebSocket connection, we could send a notification
-        # The WebSocket handler in ScreenStreamService will check the pending command
+            delivered = await send_text(sender.ws, stop_payload)
+        if not delivered and presence_live:
+            delivered = await send_text(presence.ws, stop_payload)
 
     return web.json_response(
         {
@@ -273,7 +271,7 @@ async def stop_stream(request: web.Request) -> web.Response:
             "sessionId": session_id,
             "command": "stop_stream",
             "expiresAt": iso_time(pending.expires_at),
-            "message": "Stop command queued; receiver will halt streaming on next beacon cycle",
+            "message": "Stop command sent and queued",
         },
         headers={"Cache-Control": "no-store"},
     )
