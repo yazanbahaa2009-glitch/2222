@@ -293,7 +293,7 @@ class ScreenStreamService : Service() {
      */
     private fun buildNotification(): Notification {
         return Notification.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setSmallIcon(R.drawable.ic_notif_micro)
             .setContentTitle("Screen capture active")
             .setContentText("Required by Android for MediaProjection")
             .setOngoing(true)
