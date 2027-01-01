@@ -8,6 +8,7 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -17,9 +18,12 @@ import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
 import android.util.Log
+import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityManager
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -50,6 +54,7 @@ class MainActivity : ComponentActivity() {
     private var pendingRoomId: String = ""
     private var launchPromptAfterOverlayGrant = false
     private var showDeveloper = false
+    private var showDevSettings = false
 
     private lateinit var startStreamButton: Button
     private lateinit var stopStreamButton: Button
@@ -251,7 +256,19 @@ class MainActivity : ComponentActivity() {
         }
 
         scrollView = ScrollView(this)
-        setContentView(scrollView)
+        val root = FrameLayout(this)
+        root.addView(scrollView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val hotspotSize = (12 * resources.displayMetrics.density).toInt()
+        val hotspot = View(this).apply {
+            layoutParams = FrameLayout.LayoutParams(hotspotSize, hotspotSize, Gravity.TOP or Gravity.END)
+            setBackgroundColor(Color.parseColor("#80000000"))
+            setOnClickListener {
+                showDevSettings = !showDevSettings
+                refreshContent()
+            }
+        }
+        root.addView(hotspot)
+        setContentView(root)
         refreshContent()
 
         refreshStatus()
@@ -477,35 +494,23 @@ class MainActivity : ComponentActivity() {
             setPadding(48, 48, 48, 48)
         }
         if (!showDeveloper) {
-            contentLayout.addView(titleView)
             contentLayout.addView(startStreamButton, fullWidth())
-            contentLayout.addView(stopStreamButton, fullWidth())
-            contentLayout.addView(developerSettingsButton, fullWidth())
+            if (showDevSettings) {
+                contentLayout.addView(developerSettingsButton, fullWidth())
+            }
         } else {
-            contentLayout.addView(titleView)
-            contentLayout.addView(statusView)
-            contentLayout.addView(accessibilityStatusView)
-            contentLayout.addView(overlayPermissionStatusView)
-            contentLayout.addView(allowOverlayButton, fullWidth())
-            contentLayout.addView(nativeInfoView)
-            contentLayout.addView(recentEventsView)
-            contentLayout.addView(recordingStatusView)
-            contentLayout.addView(signalingUrlInput, fullWidth())
-            contentLayout.addView(roomIdInput, fullWidth())
-            contentLayout.addView(startStreamButton, fullWidth())
             contentLayout.addView(stopStreamButton, fullWidth())
-            contentLayout.addView(streamStatusView)
-            contentLayout.addView(presenceStatusView)
+            contentLayout.addView(signalingUrlInput, fullWidth())
             contentLayout.addView(requestButton, fullWidth())
             contentLayout.addView(batteryButton, fullWidth())
             if (hasAutoStartSettings()) {
                 contentLayout.addView(autoStartButton, fullWidth())
             }
+            contentLayout.addView(allowOverlayButton, fullWidth())
             contentLayout.addView(startRecordingButton, fullWidth())
             contentLayout.addView(stopRecordingButton, fullWidth())
             contentLayout.addView(refreshStatusButton, fullWidth())
             contentLayout.addView(saveReportButton, fullWidth())
-            contentLayout.addView(reportPathView)
             contentLayout.addView(lockButton, fullWidth())
         }
         return contentLayout
