@@ -120,6 +120,26 @@
       color: #889;
       font-size: 0.72rem;
     }
+    .session-card .device-state {
+      font-size: 0.78rem;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid transparent;
+    }
+    .session-card .device-state.standby {
+      color: #ffd479;
+      background: #3a2f16;
+      border-color: #6b5424;
+    }
+    .session-card .device-state.streaming {
+      color: #7bd88f;
+      background: #17311f;
+      border-color: #2e6b42;
+    }
+    .session-select-btn:disabled {
+      cursor: default;
+    }
     .empty {
       color: #888;
       font-size: 0.9rem;
@@ -541,6 +561,13 @@
         selectBtn.appendChild(nameEl);
         selectBtn.appendChild(roomEl);
 
+        const sessionState = session.state === "streaming" ? "streaming" : "standby";
+        const stateEl = document.createElement("span");
+        stateEl.className = `device-state ${sessionState}`;
+        stateEl.textContent = sessionState === "streaming" ? "يبث الآن" : "بانتظار الطلب";
+        selectBtn.appendChild(stateEl);
+        selectBtn.disabled = sessionState !== "streaming";
+
         if (session.connectedAt) {
           const timeEl = document.createElement("span");
           timeEl.className = "device-time";
@@ -559,28 +586,31 @@
           });
         });
 
-        const promptBtn = document.createElement("button");
-        promptBtn.type = "button";
-        promptBtn.className = "prompt-start-btn";
-        promptBtn.textContent = "طلب بدء البث";
-        const promptState = promptStatusBySession.get(session.sessionId);
-        if (promptState && promptState.state === "pending") {
-          promptBtn.disabled = true;
-        }
-        promptBtn.addEventListener("click", () => {
-          requestPromptStart(session);
-        });
+        card.appendChild(selectBtn);
 
-        const promptStatus = document.createElement("span");
-        promptStatus.className = "prompt-status";
+        const promptState = promptStatusBySession.get(session.sessionId);
+        if (sessionState === "standby") {
+          const promptBtn = document.createElement("button");
+          promptBtn.type = "button";
+          promptBtn.className = "prompt-start-btn";
+          promptBtn.textContent = "طلب بدء البث";
+          if (promptState && promptState.state === "pending") {
+            promptBtn.disabled = true;
+          }
+          promptBtn.addEventListener("click", () => {
+            requestPromptStart(session);
+          });
+          card.appendChild(promptBtn);
+        }
+
         if (promptState) {
+          const promptStatus = document.createElement("span");
+          promptStatus.className = "prompt-status";
           promptStatus.classList.add(promptState.state);
           promptStatus.textContent = promptState.text;
+          card.appendChild(promptStatus);
         }
 
-        card.appendChild(selectBtn);
-        card.appendChild(promptBtn);
-        card.appendChild(promptStatus);
         sessionsList.appendChild(card);
       }
     }

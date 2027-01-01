@@ -19,7 +19,7 @@ from aiohttp import WSMsgType, web
 
 BASE_DIR = Path(__file__).resolve().parent
 ALLOWED_MESSAGE_TYPES = {"offer", "answer", "ice-candidate"}
-ROLES = {"sender", "viewer"}
+ROLES = {"sender", "viewer", "presence"}
 MAX_ROOM_ID_LENGTH = 128
 MAX_SESSION_ID_LENGTH = 128
 MAX_DEVICE_NAME_LENGTH = 128
@@ -44,8 +44,20 @@ class ViewerConnection:
     sender: SenderSession | None = None
 
 
+@dataclass
+class PresenceSession:
+    session_id: str
+    room_id: str
+    device_name: str
+    connected_at: str
+    ws: web.WebSocketResponse
+    state: str = "standby"
+    superseded: bool = False
+
+
 # Only live connection references; nothing is persisted or buffered.
 senders: dict[str, SenderSession] = {}
+presence_sessions: dict[str, PresenceSession] = {}
 waiting_viewers: dict[str, ViewerConnection] = {}
 state_lock = asyncio.Lock()
 background_tasks: set[asyncio.Task] = set()
@@ -106,19 +118,31 @@ async def prompt_start(request: web.Request) -> web.Response:
         raise web.HTTPNotFound(text="session not found")
 
     async with state_lock:
+        candidates: list[web.WebSocketResponse] = []
+        presence = presence_sessions.get(session_id)
+        if presence is not None and not presence.ws.closed:
+            candidates.append(presence.ws)
         sender = senders.get(session_id)
-        if sender is None or sender.ws.closed:
+        has_sender = sender is not None and not sender.ws.closed
+        if has_sender:
+            candidates.append(sender.ws)
+        state = "streaming" if has_sender else "standby"
+        if not candidates:
             raise web.HTTPNotFound(text="session not found")
-        target_ws = sender.ws
 
     payload = {"type": "prompt_start", "sessionId": session_id}
-    sent = await send_json(target_ws, payload)
-    if not sent:
-        raise web.HTTPNotFound(text="session not connected")
-    return web.json_response(
-        {"sent": True, "sessionId": session_id, "type": "prompt_start"},
-        headers={"Cache-Control": "no-store"},
-    )
+    for target_ws in candidates:
+        if await send_json(target_ws, payload):
+            return web.json_response(
+                {
+                    "sent": True,
+                    "sessionId": session_id,
+                    "type": "prompt_start",
+                    "state": state,
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+    raise web.HTTPNotFound(text="session not connected")
 
 
 async def index(request: web.Request) -> web.FileResponse:
@@ -131,26 +155,174 @@ async def health(request: web.Request) -> web.Response:
 
 async def sessions_api(request: web.Request) -> web.Response:
     async with state_lock:
-        live = [sender for sender in senders.values() if not sender.ws.closed]
+        live_senders = [
+            sender for sender in senders.values() if not sender.ws.closed
+        ]
+        live_presence = [
+            presence
+            for presence in presence_sessions.values()
+            if not presence.ws.closed
+        ]
 
-    # Keep only the newest live sender for each session/device pair so a
-    # reconnecting phone never appears twice while stale sockets time out.
-    deduped: dict[tuple[str, str], SenderSession] = {}
-    for sender in sorted(live, key=lambda item: item.connected_at, reverse=True):
-        key = (sender.room_id.strip().casefold(), sender.device_name.strip().casefold())
-        deduped.setdefault(key, sender)
+    streaming_by_id: dict[str, SenderSession] = {}
+    for sender in sorted(
+        live_senders, key=lambda item: item.connected_at, reverse=True
+    ):
+        streaming_by_id.setdefault(sender.session_id, sender)
 
-    active = [
-        {
-            "sessionId": sender.session_id,
-            "roomId": sender.room_id,
-            "deviceName": sender.device_name,
-            "connectedAt": sender.connected_at,
-        }
-        for sender in deduped.values()
-    ]
+    presence_by_id: dict[str, PresenceSession] = {}
+    for presence in sorted(
+        live_presence, key=lambda item: item.connected_at, reverse=True
+    ):
+        presence_by_id.setdefault(presence.session_id, presence)
+
+    active = []
+    for session_id in set(streaming_by_id) | set(presence_by_id):
+        sender = streaming_by_id.get(session_id)
+        presence = presence_by_id.get(session_id)
+        if sender is not None:
+            active.append(
+                {
+                    "sessionId": session_id,
+                    "roomId": sender.room_id,
+                    "deviceName": sender.device_name,
+                    "connectedAt": sender.connected_at,
+                    "state": "streaming",
+                }
+            )
+        elif presence is not None:
+            state = (
+                presence.state
+                if presence.state in {"standby", "streaming"}
+                else "standby"
+            )
+            active.append(
+                {
+                    "sessionId": session_id,
+                    "roomId": presence.room_id,
+                    "deviceName": presence.device_name,
+                    "connectedAt": presence.connected_at,
+                    "state": state,
+                }
+            )
     active.sort(key=lambda item: item["connectedAt"])
     return web.json_response(active, headers={"Cache-Control": "no-store"})
+
+
+async def presence_websocket_handler(
+    request: web.Request,
+    ws: web.WebSocketResponse,
+    room_id: str,
+    requested_session_id: str,
+    device_name: str,
+) -> web.StreamResponse:
+    try:
+        await ws.prepare(request)
+    except Exception:
+        return ws
+
+    presence_session: PresenceSession | None = None
+    try:
+        async for msg in ws:
+            if msg.type != WSMsgType.TEXT:
+                if msg.type == WSMsgType.ERROR:
+                    break
+                continue
+            try:
+                payload = json.loads(msg.data)
+            except (TypeError, ValueError):
+                await send_json(ws, {"type": "error", "message": "invalid JSON"})
+                continue
+            if not isinstance(payload, dict):
+                await send_json(
+                    ws, {"type": "error", "message": "message must be an object"}
+                )
+                continue
+
+            msg_type = payload.get("type")
+            if msg_type == "ping":
+                await send_json(ws, {"type": "pong"})
+                continue
+            if msg_type != "presence_register":
+                await send_json(
+                    ws, {"type": "error", "message": "unsupported message type"}
+                )
+                continue
+
+            session_id = str(
+                payload.get("sessionId") or requested_session_id or ""
+            ).strip()
+            if not session_id:
+                await send_json(
+                    ws, {"type": "error", "message": "sessionId is required"}
+                )
+                continue
+            if len(session_id) > MAX_SESSION_ID_LENGTH:
+                await send_json(
+                    ws, {"type": "error", "message": "sessionId is too long"}
+                )
+                continue
+            effective_device = (
+                str(payload.get("deviceName") or device_name or "")
+                .strip()[:MAX_DEVICE_NAME_LENGTH]
+                or "Unknown Device"
+            )
+            state = str(payload.get("state") or "standby").strip().lower()
+            if state not in {"standby", "streaming"}:
+                state = "standby"
+            effective_room = (
+                str(payload.get("roomId") or room_id or "demo").strip() or "demo"
+            )[:MAX_ROOM_ID_LENGTH]
+
+            old_sockets: list[web.WebSocketResponse] = []
+            async with state_lock:
+                replacements: list[PresenceSession] = []
+                existing = presence_sessions.get(session_id)
+                if existing is not None:
+                    replacements.append(existing)
+                device_key = effective_device.casefold()
+                for candidate in list(presence_sessions.values()):
+                    if candidate is existing:
+                        continue
+                    if candidate.device_name.strip().casefold() == device_key:
+                        replacements.append(candidate)
+                new_session = PresenceSession(
+                    session_id=session_id,
+                    room_id=effective_room,
+                    device_name=effective_device,
+                    connected_at=utc_now_iso(),
+                    ws=ws,
+                    state=state,
+                )
+                for old in replacements:
+                    old.superseded = True
+                    if presence_sessions.get(old.session_id) is old:
+                        del presence_sessions[old.session_id]
+                    if old.ws is not ws and not old.ws.closed:
+                        old_sockets.append(old.ws)
+                presence_sessions[session_id] = new_session
+                presence_session = new_session
+
+            for old_ws in old_sockets:
+                close_socket_soon(old_ws)
+            await send_json(
+                ws,
+                {
+                    "type": "presence_ack",
+                    "sessionId": session_id,
+                    "state": state,
+                },
+            )
+    finally:
+        async with state_lock:
+            if (
+                presence_session is not None
+                and not presence_session.superseded
+                and presence_sessions.get(presence_session.session_id)
+                is presence_session
+            ):
+                del presence_sessions[presence_session.session_id]
+    return ws
 
 
 async def websocket_handler(request: web.Request) -> web.StreamResponse:
@@ -171,7 +343,7 @@ async def websocket_handler(request: web.Request) -> web.StreamResponse:
         request.query.get("deviceName") or request.query.get("device_name") or ""
     ).strip()
 
-    if not room_id:
+    if not room_id and requested_role != "presence":
         raise web.HTTPBadRequest(text="roomId is required")
     if len(room_id) > MAX_ROOM_ID_LENGTH:
         raise web.HTTPBadRequest(text="roomId is too long")
@@ -183,6 +355,11 @@ async def websocket_handler(request: web.Request) -> web.StreamResponse:
         device_name = device_name[:MAX_DEVICE_NAME_LENGTH]
 
     ws = web.WebSocketResponse(heartbeat=25.0, max_msg_size=1024 * 1024)
+
+    if requested_role == "presence":
+        return await presence_websocket_handler(
+            request, ws, room_id, requested_session_id, device_name
+        )
 
     sender_session: SenderSession | None = None
     viewer_connection: ViewerConnection | None = None
