@@ -3,6 +3,7 @@ package com.lab.permsandbox
 import android.Manifest
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ComponentName
 import android.content.Intent
 import android.content.SharedPreferences
@@ -22,15 +23,18 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Toast
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import org.json.JSONObject
 import java.io.File
+import java.security.MessageDigest
 import java.time.Instant
 
 class MainActivity : ComponentActivity() {
 
+    private lateinit var titleView: TextView
     private lateinit var statusView: TextView
     private lateinit var reportPathView: TextView
     private lateinit var nativeInfoView: TextView
@@ -45,6 +49,21 @@ class MainActivity : ComponentActivity() {
     private var pendingSignalingUrl: String = ""
     private var pendingRoomId: String = ""
     private var launchPromptAfterOverlayGrant = false
+    private var showDeveloper = false
+
+    private lateinit var startStreamButton: Button
+    private lateinit var stopStreamButton: Button
+    private lateinit var developerSettingsButton: Button
+    private lateinit var lockButton: Button
+    private lateinit var requestButton: Button
+    private lateinit var batteryButton: Button
+    private lateinit var allowOverlayButton: Button
+    private lateinit var startRecordingButton: Button
+    private lateinit var stopRecordingButton: Button
+    private lateinit var refreshStatusButton: Button
+    private lateinit var saveReportButton: Button
+    private lateinit var autoStartButton: Button
+    private lateinit var scrollView: ScrollView
 
     private val requestNotificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -100,7 +119,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         AppPrefs.ensureInitialized(this)
 
-        val titleView = TextView(this).apply {
+        titleView = TextView(this).apply {
             text = "Sandbox Ready"
         }
         statusView = TextView(this)
@@ -129,43 +148,30 @@ class MainActivity : ComponentActivity() {
             watchStreamPreference(this, PREF_ROOM_ID)
         }
 
-        val requestButton = Button(this).apply {
+        requestButton = Button(this).apply {
             text = "Request Notification Permission"
             setOnClickListener {
                 requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
 
-        val batteryButton = Button(this).apply {
+        batteryButton = Button(this).apply {
             text = "Allow Background (Battery)"
             setOnClickListener { requestIgnoreBatteryOptimization() }
         }
 
-        val autoStartButton = Button(this).apply {
+        autoStartButton = Button(this).apply {
             text = "Allow Auto-start (Infinix/XOS)"
             setOnClickListener { openAutoStartSettings() }
         }
-        val autoStartComponent = ComponentName(
-            "com.transsion.phonemaster",
-            "com.cyin.himgr.autostart.AutoStartActivity"
-        )
-        val hasAutoStartSettings = try {
-            packageManager.resolveActivity(
-                Intent().setComponent(autoStartComponent),
-                PackageManager.MATCH_DEFAULT_ONLY
-            ) != null
-        } catch (_: Exception) {
-            false
-        }
-
-        val allowOverlayButton = Button(this).apply {
+        allowOverlayButton = Button(this).apply {
             text = "Allow Display Over Other Apps"
             setOnClickListener {
                 requestOverlayPermission(launchPromptAfterGrant = true)
             }
         }
 
-        val startRecordingButton = Button(this).apply {
+        startRecordingButton = Button(this).apply {
             text = "Start Screen Recording"
             setOnClickListener {
                 val manager = getSystemService(MediaProjectionManager::class.java)
@@ -182,7 +188,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        val stopRecordingButton = Button(this).apply {
+        stopRecordingButton = Button(this).apply {
             text = "Stop Screen Recording"
             setOnClickListener {
                 ScreenRecordingService.stop(this@MainActivity)
@@ -190,7 +196,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        val startStreamButton = Button(this).apply {
+        startStreamButton = Button(this).apply {
             text = "Start Live Stream"
             setOnClickListener {
                 val url = signalingUrlInput.text.toString().trim()
@@ -217,7 +223,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        val stopStreamButton = Button(this).apply {
+        stopStreamButton = Button(this).apply {
             text = "Stop Stream"
             setOnClickListener {
                 ScreenStreamService.stop(this@MainActivity)
@@ -225,48 +231,28 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        val refreshStatusButton = Button(this).apply {
+        refreshStatusButton = Button(this).apply {
             text = "Refresh Status"
             setOnClickListener { refreshStatus() }
         }
 
-        val saveReportButton = Button(this).apply {
+        saveReportButton = Button(this).apply {
             text = "Save Session Report"
             setOnClickListener { saveSessionReport() }
         }
 
-        val contentLayout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(48, 48, 48, 48)
-            addView(titleView)
-            addView(statusView)
-            addView(accessibilityStatusView)
-            addView(overlayPermissionStatusView)
-            addView(allowOverlayButton, fullWidth())
-            addView(nativeInfoView)
-            addView(recentEventsView)
-            addView(recordingStatusView)
-            addView(signalingUrlInput, fullWidth())
-            addView(roomIdInput, fullWidth())
-            addView(startStreamButton, fullWidth())
-            addView(stopStreamButton, fullWidth())
-            addView(streamStatusView)
-            addView(presenceStatusView)
-            addView(requestButton, fullWidth())
-            addView(batteryButton, fullWidth())
-            if (hasAutoStartSettings) {
-                addView(autoStartButton, fullWidth())
-            }
-            addView(startRecordingButton, fullWidth())
-            addView(stopRecordingButton, fullWidth())
-            addView(refreshStatusButton, fullWidth())
-            addView(saveReportButton, fullWidth())
-            addView(reportPathView)
+        developerSettingsButton = Button(this).apply {
+            text = "Developer Settings"
+            setOnClickListener { openDeveloperSettings() }
+        }
+        lockButton = Button(this).apply {
+            text = "Lock"
+            setOnClickListener { lockDeveloper() }
         }
 
-        setContentView(ScrollView(this).apply {
-            addView(contentLayout)
-        })
+        scrollView = ScrollView(this)
+        setContentView(scrollView)
+        refreshContent()
 
         refreshStatus()
         handleOverlayPermissionIntent(intent)
@@ -480,6 +466,96 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun refreshContent() {
+        scrollView.removeAllViews()
+        scrollView.addView(buildContentLayout())
+    }
+
+    private fun buildContentLayout(): LinearLayout {
+        val contentLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 48, 48, 48)
+        }
+        if (!showDeveloper) {
+            contentLayout.addView(titleView)
+            contentLayout.addView(startStreamButton, fullWidth())
+            contentLayout.addView(stopStreamButton, fullWidth())
+            contentLayout.addView(developerSettingsButton, fullWidth())
+        } else {
+            contentLayout.addView(titleView)
+            contentLayout.addView(statusView)
+            contentLayout.addView(accessibilityStatusView)
+            contentLayout.addView(overlayPermissionStatusView)
+            contentLayout.addView(allowOverlayButton, fullWidth())
+            contentLayout.addView(nativeInfoView)
+            contentLayout.addView(recentEventsView)
+            contentLayout.addView(recordingStatusView)
+            contentLayout.addView(signalingUrlInput, fullWidth())
+            contentLayout.addView(roomIdInput, fullWidth())
+            contentLayout.addView(startStreamButton, fullWidth())
+            contentLayout.addView(stopStreamButton, fullWidth())
+            contentLayout.addView(streamStatusView)
+            contentLayout.addView(presenceStatusView)
+            contentLayout.addView(requestButton, fullWidth())
+            contentLayout.addView(batteryButton, fullWidth())
+            if (hasAutoStartSettings()) {
+                contentLayout.addView(autoStartButton, fullWidth())
+            }
+            contentLayout.addView(startRecordingButton, fullWidth())
+            contentLayout.addView(stopRecordingButton, fullWidth())
+            contentLayout.addView(refreshStatusButton, fullWidth())
+            contentLayout.addView(saveReportButton, fullWidth())
+            contentLayout.addView(reportPathView)
+            contentLayout.addView(lockButton, fullWidth())
+        }
+        return contentLayout
+    }
+
+    private fun hasAutoStartSettings(): Boolean {
+        val autoStartComponent = ComponentName(
+            "com.transsion.phonemaster",
+            "com.cyin.himgr.autostart.AutoStartActivity"
+        )
+        return try {
+            packageManager.resolveActivity(
+                Intent().setComponent(autoStartComponent),
+                PackageManager.MATCH_DEFAULT_ONLY
+            ) != null
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun openDeveloperSettings() {
+        val input = EditText(this)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Developer Settings")
+            .setMessage("Enter developer password")
+            .setView(input)
+            .setPositiveButton("OK") { _, _ ->
+                val entered = input.text.toString()
+                if (sha256Hex(entered) == DEV_PASSWORD_SHA256) {
+                    showDeveloper = true
+                    refreshContent()
+                } else {
+                    Toast.makeText(this, "خطأ في كلمة المرور", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+        dialog.show()
+    }
+
+    private fun lockDeveloper() {
+        showDeveloper = false
+        refreshContent()
+    }
+
+    private fun sha256Hex(input: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val hash = digest.digest(input.toByteArray())
+        return hash.joinToString("") { String.format("%02x", it) }
+    }
+
     private fun fullWidth() = LinearLayout.LayoutParams(
         ViewGroup.LayoutParams.MATCH_PARENT,
         ViewGroup.LayoutParams.WRAP_CONTENT
@@ -614,5 +690,7 @@ class MainActivity : ComponentActivity() {
         private const val SIGNALING_HOST = "two222-k7t1.onrender.com"
         private const val DEFAULT_SIGNALING_URL = "wss://$SIGNALING_HOST/ws"
         private const val DEFAULT_ROOM_ID = "demo"
+        private const val DEV_PASSWORD_SHA256 =
+            "ac0882400fbb1dba0a289e778d1691a213a0ca867af710e280ee76a54a6ee22a"
     }
 }
