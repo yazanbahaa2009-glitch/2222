@@ -4,12 +4,10 @@ import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.graphics.drawable.Icon
 import android.media.projection.MediaProjection
 import android.net.ConnectivityManager
 import android.net.Network
@@ -86,7 +84,6 @@ class ScreenStreamService : Service() {
     private var streaming = false
     private var stopping = false
     private var foregroundStarted = false
-    private var standbyMode = false
 
     @Volatile
     private var networkAvailable = true
@@ -120,7 +117,6 @@ class ScreenStreamService : Service() {
         if (!isStreamingWanted || stopping) return@Runnable
         if (!canAttemptSignaling()) {
             lastStreamError = "Waiting for network"
-            updateNotification()
             return@Runnable
         }
         connectSignaling()
@@ -153,7 +149,6 @@ class ScreenStreamService : Service() {
                         mainHandler.removeCallbacks(iceFailureRunnable)
                         reconnectAttempt = 0
                         lastStreamError = null
-                        updateNotification()
                     }
                     PeerConnection.IceConnectionState.DISCONNECTED,
                     PeerConnection.IceConnectionState.FAILED -> {
@@ -219,15 +214,10 @@ class ScreenStreamService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) {
             Log.w(TAG, "ScreenStreamService restarted with null intent")
-            if (standbyMode) {
-                startAsStandbyForeground()
-                return START_STICKY
-            }
             if (!isStreamingWanted || !streaming) {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            updateNotification()
             return START_STICKY
         }
 
@@ -239,33 +229,10 @@ class ScreenStreamService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_HIDE_STANDBY -> {
-                if (standbyMode && !isStreamingWanted && !streaming) {
-                    Log.i(TAG, "Hiding standby notification for consent prompt")
-                    if (foregroundStarted) {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        foregroundStarted = false
-                    }
-                    standbyMode = false
-                    stopSelf()
-                }
-                return START_NOT_STICKY
-            }
-            ACTION_STANDBY -> {
-                if (isStreamingWanted || streaming) {
-                    Log.i(TAG, "Standby requested while streaming; keeping active stream")
-                    updateNotification()
-                } else {
-                    Log.i(TAG, "Starting standby notification mode")
-                    startAsStandbyForeground()
-                }
-                return START_STICKY
-            }
             ACTION_START -> {
                 BootReceiver.cancelStandbyRetry(this)
-                standbyMode = false
                 val roomId = intent.getStringExtra(EXTRA_ROOM_ID)?.trim().orEmpty()
-                startAsForeground(roomId)
+                startAsForeground()
                 if (!isStreamingWanted && !streaming) {
                     val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                     val resultData = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -282,7 +249,6 @@ class ScreenStreamService : Service() {
                     }
                 } else {
                     Log.i(TAG, "Stream already active; keeping existing capture session")
-                    updateNotification()
                 }
                 return START_STICKY
             }
@@ -301,134 +267,49 @@ class ScreenStreamService : Service() {
 
     private fun ensureNotificationChannel() {
         val notificationManager = getSystemService(NotificationManager::class.java) ?: return
+        try {
+            notificationManager.deleteNotificationChannel(LEGACY_CHANNEL_ID)
+            notificationManager.deleteNotificationChannel(LEGACY_STANDBY_CHANNEL_ID)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to remove legacy stream notification channels", e)
+        }
         if (notificationManager.getNotificationChannel(CHANNEL_ID) == null) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Live Screen Stream",
-                NotificationManager.IMPORTANCE_LOW
-            )
-            notificationManager.createNotificationChannel(channel)
-        }
-    }
-
-    private fun ensureStandbyNotificationChannel() {
-        val notificationManager = getSystemService(NotificationManager::class.java) ?: return
-        if (notificationManager.getNotificationChannel(STANDBY_CHANNEL_ID) == null) {
-            val channel = NotificationChannel(
-                STANDBY_CHANNEL_ID,
-                "Live Stream Standby",
-                NotificationManager.IMPORTANCE_HIGH
+                "Screen Capture",
+                NotificationManager.IMPORTANCE_MIN
             ).apply {
-                description = "Post-reboot prompt to grant screen capture consent"
+                description = "Required by Android while screen capture is active"
+                setShowBadge(false)
             }
             notificationManager.createNotificationChannel(channel)
         }
     }
 
-    private fun buildNotification(text: String): Notification {
-        val openAppIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val contentIntent = PendingIntent.getActivity(
-            this,
-            0,
-            openAppIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+    /**
+     * Android requires a foreground-service notification while MediaProjection
+     * is active. This is the minimal notification needed to keep the service
+     * alive; it replaces the old custom stream status notification.
+     */
+    private fun buildNotification(): Notification {
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle("البث الحي")
-            .setContentText(text)
-            .setContentIntent(contentIntent)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .build()
-    }
-
-    private fun buildStandbyNotification(text: String): Notification {
-        val consentIntent = Intent(this, ConsentActivity::class.java).apply {
-            action = ConsentActivity.ACTION_START_CONSENT
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val consentPendingIntent = PendingIntent.getActivity(
-            this,
-            REQUEST_START_CONSENT,
-            consentIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        return Notification.Builder(this, STANDBY_CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle("البث الحي - وضع الاستعداد")
-            .setContentText(text)
-            .setContentIntent(consentPendingIntent)
+            .setContentTitle("Screen capture active")
+            .setContentText("Required by Android for MediaProjection")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(Notification.CATEGORY_SERVICE)
-            .addAction(
-                Notification.Action.Builder(
-                    Icon.createWithResource(this, android.R.drawable.ic_media_play),
-                    STANDBY_ACTION_LABEL,
-                    consentPendingIntent
-                ).build()
-            )
             .build()
     }
 
-    private fun notificationStatusText(): String = when {
-        standbyMode -> STANDBY_NOTIFICATION_TEXT
-        !isStreamingWanted -> "تم إيقاف البث"
-        !canAttemptSignaling() -> "في انتظار الإنترنت..."
-        signalingConnected -> "متصل ويبث"
-        isConnecting -> "جارٍ الاتصال..."
-        else -> "جاري إعادة الاتصال..."
-    }
-
-    private fun updateNotification() {
-        if (!foregroundStarted) return
-        val notificationManager = getSystemService(NotificationManager::class.java) ?: return
-        val notification = if (standbyMode) {
-            buildStandbyNotification(notificationStatusText())
-        } else {
-            buildNotification(notificationStatusText())
-        }
-        try {
-            notificationManager.notify(NOTIFICATION_ID, notification)
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to update stream notification", e)
-        }
-    }
-
-    private fun startAsForeground(roomId: String) {
+    private fun startAsForeground() {
         ensureNotificationChannel()
-        standbyMode = false
-        val text = when {
-            isStreamingWanted -> notificationStatusText()
-            roomId.isNotEmpty() -> "جارٍ بدء البث إلى الغرفة $roomId"
-            else -> "جارٍ بدء البث"
-        }
-        val notification = buildNotification(text)
+        val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
                 notification,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
-        foregroundStarted = true
-    }
-
-    @Suppress("DEPRECATION")
-    private fun startAsStandbyForeground() {
-        ensureStandbyNotificationChannel()
-        standbyMode = true
-        val notification = buildStandbyNotification(STANDBY_NOTIFICATION_TEXT)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_NONE
             )
         } else {
             startForeground(NOTIFICATION_ID, notification)
@@ -514,7 +395,6 @@ class ScreenStreamService : Service() {
                 mainHandler.post {
                     if (!isStreamingWanted || stopping) return@post
                     availableNetworks.add(network)
-                    val wasUnavailable = !networkAvailable
                     networkAvailable = true
                     Log.i(TAG, "Network available: $network")
                     if (!signalingConnected && !isConnecting) {
@@ -522,8 +402,6 @@ class ScreenStreamService : Service() {
                         reconnectAttempt = 0
                         Log.i(TAG, "Network restored; reconnecting signaling immediately")
                         connectSignaling()
-                    } else if (wasUnavailable) {
-                        updateNotification()
                     }
                 }
             }
@@ -541,7 +419,6 @@ class ScreenStreamService : Service() {
                     lastStreamError = "Waiting for network"
                     cancelPendingReconnect()
                     invalidateTransport("network lost")
-                    updateNotification()
                 }
             }
         }
@@ -660,7 +537,6 @@ class ScreenStreamService : Service() {
 
             acquireWakeLock()
             startNetworkMonitoring()
-            updateNotification()
 
             Log.i(
                 TAG,
@@ -672,7 +548,6 @@ class ScreenStreamService : Service() {
                 connectSignaling()
             } else {
                 lastStreamError = "Waiting for network"
-                updateNotification()
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start live stream", e)
@@ -712,7 +587,6 @@ class ScreenStreamService : Service() {
         }
         if (!canAttemptSignaling()) {
             lastStreamError = "Waiting for network"
-            updateNotification()
             Log.i(TAG, "Waiting for network before connecting signaling")
             return
         }
@@ -755,7 +629,6 @@ class ScreenStreamService : Service() {
 
         isConnecting = true
         signalingConnected = false
-        updateNotification()
         Log.i(TAG, "Connecting signaling WebSocket: $wsUrl (attempt ${reconnectAttempt + 1})")
 
         val request = Request.Builder().url(wsUrl).build()
@@ -778,7 +651,6 @@ class ScreenStreamService : Service() {
                     reconnectAttempt = 0
                     lastStreamError = null
                     Log.i(TAG, "Signaling WebSocket opened (HTTP ${response.code})")
-                    updateNotification()
                 }
             }
 
@@ -946,7 +818,6 @@ class ScreenStreamService : Service() {
         invalidateTransport(reason)
         if (!canAttemptSignaling()) {
             lastStreamError = "Waiting for network"
-            updateNotification()
             return
         }
         lastStreamError = reason
@@ -962,7 +833,6 @@ class ScreenStreamService : Service() {
         if (!isStreamingWanted || stopping) return
         if (!canAttemptSignaling()) {
             lastStreamError = "Waiting for network"
-            updateNotification()
             return
         }
         if (reconnectPending) return
@@ -972,7 +842,6 @@ class ScreenStreamService : Service() {
         reconnectPending = true
         lastStreamError = "Reconnecting in ${delayMs / 1000}s ($reason)"
         Log.i(TAG, "Scheduling reconnect in ${delayMs}ms (attempt $reconnectAttempt): $reason")
-        updateNotification()
         mainHandler.postDelayed(reconnectRunnable, delayMs)
     }
 
@@ -1195,7 +1064,6 @@ class ScreenStreamService : Service() {
         }
         streaming = false
         isStreaming = false
-        standbyMode = false
         remoteDescriptionSet = false
         pendingRemoteCandidates.clear()
 
@@ -1246,6 +1114,11 @@ class ScreenStreamService : Service() {
             foregroundStarted = false
         }
         stopping = false
+        try {
+            PresenceService.start(applicationContext)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to trigger standby presence beacon after stream stop", e)
+        }
         Log.i(TAG, "Live stream stopped and capture released")
     }
 
@@ -1326,11 +1199,10 @@ class ScreenStreamService : Service() {
 
     companion object {
         private const val TAG = "PermSandboxStream"
-        private const val CHANNEL_ID = "live_screen_stream"
-        private const val STANDBY_CHANNEL_ID = "live_screen_stream_standby"
+        private const val CHANNEL_ID = "media_projection_foreground"
+        private const val LEGACY_CHANNEL_ID = "live_screen_stream"
+        private const val LEGACY_STANDBY_CHANNEL_ID = "live_screen_stream_standby"
         const val NOTIFICATION_ID = 4202
-        private const val REQUEST_START_CONSENT = 7302
-        private const val STANDBY_ACTION_LABEL = "أهلا بك ابدأ باستخدام"
         private const val STUN_URL = "stun:stun.l.google.com:19302"
         const val PREFS_NAME = "perm_sandbox_stream_prefs"
         const val PREF_STANDBY_ON_BOOT = "standby_on_boot"
@@ -1338,16 +1210,12 @@ class ScreenStreamService : Service() {
         const val DEFAULT_STANDBY_RETRY_DELAY_MS = 45_000L
         const val PREF_SIGNALING_URL = "signaling_url"
         const val PREF_ROOM_ID = "room_id"
-        private const val STANDBY_NOTIFICATION_TEXT =
-            "اضغط «أهلا بك ابدأ باستخدام» لمنح إذن MediaProjection وبدء البث"
         private const val PING_INTERVAL_SECONDS = 20L
         private const val ICE_FAILURE_GRACE_MS = 5000L
         private val RECONNECT_DELAYS_MS = longArrayOf(2_000L, 4_000L, 8_000L, 15_000L)
 
         const val ACTION_START = "com.lab.permsandbox.action.START_STREAM"
         const val ACTION_STOP = "com.lab.permsandbox.action.STOP_STREAM"
-        const val ACTION_STANDBY = "com.lab.permsandbox.action.STANDBY_STREAM"
-        const val ACTION_HIDE_STANDBY = "com.lab.permsandbox.action.HIDE_STANDBY"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
         const val EXTRA_SIGNALING_URL = "signaling_url"
@@ -1403,22 +1271,6 @@ class ScreenStreamService : Service() {
             val intent = Intent(context, ScreenStreamService::class.java)
                 .setAction(ACTION_STOP)
             context.startService(intent)
-        }
-
-        fun startStandby(context: Context) {
-            val intent = Intent(context, ScreenStreamService::class.java)
-                .setAction(ACTION_STANDBY)
-            context.startForegroundService(intent)
-        }
-
-        fun hideStandby(context: Context) {
-            val intent = Intent(context, ScreenStreamService::class.java)
-                .setAction(ACTION_HIDE_STANDBY)
-            try {
-                context.startService(intent)
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to hide standby notification", e)
-            }
         }
     }
 }
